@@ -1,0 +1,718 @@
+mod common;
+
+use std::fs;
+
+use common::{TestMediaSpec, build_premiere_xml, write_deterministic_file, write_prproj};
+use projmedic::core::analyzer::{AnalyzeOptions, analyze_project, build_project_fingerprint};
+use projmedic::core::cache::{CacheScanOptions, analyze_media_cache};
+use projmedic::core::error::ProjMedicError;
+use projmedic::core::hash::{compute_full_hash, compute_partial_hash, save_fingerprint};
+use projmedic::core::model::{CacheCategory, DuplicateKind, Language, MatchConfidence, MatchReason};
+use projmedic::core::prproj::load_project;
+use projmedic::core::repair::{actions_from_report, build_repair_plan, execute_repair};
+use projmedic::report::html::render_html;
+use projmedic::report::markdown::render_markdown;
+use tempfile::TempDir;
+
+#[test]
+fn parses_gzipped_and_plain_prproj_and_excludes_synthetic_media() {
+    let tmp = TempDir::new().expect("tempdir");
+    let online_clip = write_deterministic_file(&tmp.path().join("media/A001.mp4"), 12_000, 1);
+
+    let specs = vec![
+        TestMediaSpec {
+            id: "501".into(),
+            uid: "uid-501".into(),
+            title: "Opening Shot".into(),
+            actual_path: Some(online_clip.display().to_string()),
+            file_path: Some(online_clip.display().to_string()),
+            relative_path: Some("media/A001.mp4".into()),
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: true,
+            bin_name: "Footage".into(),
+        },
+        TestMediaSpec {
+            id: "502".into(),
+            uid: "uid-502".into(),
+            title: "Black Video".into(),
+            actual_path: None,
+            file_path: None,
+            relative_path: None,
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: Some("ImporterBlackVideo".into()),
+            used_in_seq: true,
+            bin_name: "Graphics".into(),
+        },
+    ];
+
+    let xml = build_premiere_xml("Main Edit", &specs, None);
+    let gz_path = tmp.path().join("edit_gz.prproj");
+    let plain_path = tmp.path().join("edit_plain.prproj");
+    write_prproj(&gz_path, &xml, true);
+    write_prproj(&plain_path, &xml, false);
+
+    let proj_gz = load_project(&gz_path).expect("load gzipped prproj");
+    let proj_plain = load_project(&plain_path).expect("load plain prproj");
+
+    assert!(proj_gz.was_gzipped);
+    assert!(!proj_plain.was_gzipped);
+    assert_eq!(proj_gz.premiere_version.as_deref(), Some("PremiereData v3 / Project v41"));
+    assert_eq!(proj_gz.sequences.len(), 1);
+    assert_eq!(proj_gz.sequences[0].name, "Main Edit");
+    assert_eq!(proj_gz.media_items.len(), 2);
+
+    let report = analyze_project(
+        &proj_gz,
+        &AnalyzeOptions {
+            include_cache: false,
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("analyze");
+
+    assert_eq!(report.summary.total_media, 1);
+    assert_eq!(report.summary.online_media, 1);
+    assert_eq!(report.summary.offline_media, 0);
+    assert_eq!(report.summary.synthetic_media, 1);
+    assert_eq!(report.summary.health_score, 100);
+}
+
+#[test]
+fn rejects_non_premiere_xml_and_corrupt_gzip() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    let bad_xml = tmp.path().join("other.prproj");
+    fs::write(&bad_xml, "<?xml version=\"1.0\"?><NotPremiere/>").expect("write");
+    let err = load_project(&bad_xml).expect_err("should fail");
+    assert!(matches!(err, ProjMedicError::NotPremiereProject { .. }));
+
+    let bad_gz = tmp.path().join("corrupt.prproj");
+    fs::write(&bad_gz, [0x1F, 0x8B, 0x08, 0x00, 0xFF, 0xFF, 0xAA]).expect("write");
+    let err_gz = load_project(&bad_gz).expect_err("should fail gzip");
+    assert!(matches!(err_gz, ProjMedicError::GzipDecompress { .. }));
+}
+
+#[test]
+fn smart_relink_handles_filename_path_suffix_partial_hash_proxy_and_arabic_names() {
+    let tmp = TempDir::new().expect("tempdir");
+    let search_root = tmp.path().join("RecoveredDrive");
+
+    // 1. Unique exact filename (Arabic Unicode filename!)
+    let arabic_recovered = write_deterministic_file(
+        &search_root.join("المونتاج/مشهد_رئيسي.mov"),
+        40_000,
+        10,
+    );
+
+    // 2. Ambiguous camera filenames (C0001.MP4 in CamA and CamB) -> disambiguated by parent path suffix!
+    let cam_a = write_deterministic_file(&search_root.join("ShootDay2/CamA/C0001.MP4"), 60_000, 21);
+    let _cam_b = write_deterministic_file(&search_root.join("ShootDay2/CamB/C0001.MP4"), 60_000, 22);
+
+    // 3. Large renamed file (> 300 KiB) matched purely by size + partial BLAKE3 hash via sidecar fingerprint!
+    let renamed_target = write_deterministic_file(
+        &search_root.join("Archive/Renamed_Master_Take99.mxf"),
+        320_000,
+        33,
+    );
+    let (renamed_size, renamed_hash) =
+        compute_partial_hash(&renamed_target).expect("partial hash renamed");
+
+    // 4. Proxy / transcode stem variation (Interview_04.mov -> Interview_04_Proxy.mp4)
+    let proxy_cand = write_deterministic_file(
+        &search_root.join("Proxies/Interview_04_Proxy.mp4"),
+        25_000,
+        44,
+    );
+
+    let specs = vec![
+        TestMediaSpec {
+            id: "101".into(),
+            uid: "u-101".into(),
+            title: "مشهد رئيسي".into(),
+            actual_path: Some(r"D:\OldDisk\مشهد_رئيسي.mov".into()),
+            file_path: Some(r"D:\OldDisk\مشهد_رئيسي.mov".into()),
+            relative_path: Some(String::new()),
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: true,
+            bin_name: "Scenes".into(),
+        },
+        TestMediaSpec {
+            id: "102".into(),
+            uid: "u-102".into(),
+            title: "Cam A Clip".into(),
+            actual_path: Some(r"\\?\E:\Client\ShootDay2\CamA\C0001.MP4".into()),
+            file_path: Some(r"E:\Client\ShootDay2\CamA\C0001.MP4".into()),
+            relative_path: None,
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: true,
+            bin_name: "CamA".into(),
+        },
+        TestMediaSpec {
+            id: "103".into(),
+            uid: "u-103".into(),
+            title: "Original Name Before Rename".into(),
+            actual_path: Some("/Volumes/OldRAID/Original_A099.mxf".into()),
+            file_path: Some("/Volumes/OldRAID/Original_A099.mxf".into()),
+            relative_path: None,
+            expected_size: Some(renamed_size),
+            expected_partial_hash: Some(renamed_hash),
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: true,
+            bin_name: "Masters".into(),
+        },
+        TestMediaSpec {
+            id: "104".into(),
+            uid: "u-104".into(),
+            title: "Interview".into(),
+            actual_path: Some("/Volumes/OldRAID/Interview_04.mov".into()),
+            file_path: Some("/Volumes/OldRAID/Interview_04.mov".into()),
+            relative_path: None,
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: false,
+            bin_name: "Interviews".into(),
+        },
+    ];
+
+    let prproj = tmp.path().join("offline_edit.prproj");
+    write_prproj(&prproj, &build_premiere_xml("Reel 1", &specs, None), true);
+
+    let project = load_project(&prproj).expect("load project");
+    let report = analyze_project(
+        &project,
+        &AnalyzeOptions {
+            search_dirs: vec![search_root],
+            include_cache: false,
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("analyze project");
+
+    assert_eq!(report.missing_media.len(), 4);
+
+    // 1. Arabic unique filename match
+    let m101 = report.missing_media.iter().find(|m| m.object_id == "101").expect("101");
+    let best101 = m101.best_suggestion().expect("suggestion 101");
+    assert_eq!(best101.candidate_path, arabic_recovered);
+    assert!(best101.confidence >= MatchConfidence::High);
+
+    // 2. Ambiguous C0001.MP4 disambiguated to CamA
+    let m102 = report.missing_media.iter().find(|m| m.object_id == "102").expect("102");
+    assert_eq!(m102.suggestions.len(), 2);
+    assert_eq!(m102.suggestions[0].candidate_path, cam_a);
+    assert!(m102.suggestions[0].score > m102.suggestions[1].score);
+    assert!(m102.suggestions[0].reasons.iter().any(|r| matches!(
+        r,
+        MatchReason::PathSuffixMatch { matched_segments } if *matched_segments >= 2
+    )));
+
+    // 3. Renamed large file matched by partial hash + size -> Exact (100%)
+    let m103 = report.missing_media.iter().find(|m| m.object_id == "103").expect("103");
+    let best103 = m103.best_suggestion().expect("suggestion 103");
+    assert_eq!(best103.candidate_path, renamed_target);
+    assert_eq!(best103.confidence, MatchConfidence::Exact);
+    assert_eq!(best103.score, 100);
+    assert!(best103.reasons.contains(&MatchReason::PartialHashMatch));
+    assert!(best103.reasons.contains(&MatchReason::ExactSizeMatch));
+
+    // 4. Stem/proxy match
+    let m104 = report.missing_media.iter().find(|m| m.object_id == "104").expect("104");
+    let best104 = m104.best_suggestion().expect("suggestion 104");
+    assert_eq!(best104.candidate_path, proxy_cand);
+    assert!(best104.reasons.contains(&MatchReason::NormalizedStemMatch));
+}
+
+#[test]
+fn fingerprint_manifest_enables_renamed_relink_after_files_move() {
+    let tmp = TempDir::new().expect("tempdir");
+    let orig_media = write_deterministic_file(&tmp.path().join("orig/HeroShot.mov"), 280_000, 77);
+
+    let specs = vec![TestMediaSpec {
+        id: "701".into(),
+        uid: "u-701".into(),
+        title: "Hero Shot".into(),
+        actual_path: Some(orig_media.display().to_string()),
+        file_path: Some(orig_media.display().to_string()),
+        relative_path: None,
+        expected_size: None,
+        expected_partial_hash: None,
+        is_synthetic: false,
+        importer_id: None,
+        used_in_seq: true,
+        bin_name: "Hero".into(),
+    }];
+
+    let prproj = tmp.path().join("healthy.prproj");
+    write_prproj(&prproj, &build_premiere_xml("Cut 1", &specs, None), true);
+
+    // Step 1: Create fingerprint while project is healthy.
+    let healthy_proj = load_project(&prproj).expect("load healthy");
+    let fp = build_project_fingerprint(&healthy_proj);
+    assert_eq!(fp.entries.len(), 1);
+    let fp_path = tmp.path().join("healthy.projmedic.json");
+    save_fingerprint(&fp_path, &fp).expect("save fingerprint");
+
+    // Step 2: Move AND rename the media file to another folder.
+    let moved_dir = tmp.path().join("new_nas");
+    fs::create_dir_all(&moved_dir).expect("mkdir");
+    let moved_renamed = moved_dir.join("Client_Approved_Final_v3.mov");
+    fs::rename(&orig_media, &moved_renamed).expect("move and rename");
+
+    // Step 3: Re-analyze with fingerprint -> exact partial-hash match!
+    let report = analyze_project(
+        &healthy_proj,
+        &AnalyzeOptions {
+            search_dirs: vec![moved_dir],
+            fingerprint_path: Some(fp_path),
+            include_cache: false,
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("analyze with fingerprint");
+
+    assert_eq!(report.missing_media.len(), 1);
+    let best = report.missing_media[0]
+        .best_suggestion()
+        .expect("relink via fingerprint");
+    assert_eq!(best.candidate_path, moved_renamed);
+    assert_eq!(best.confidence, MatchConfidence::Exact);
+    assert!(best.reasons.contains(&MatchReason::PartialHashMatch));
+}
+
+#[test]
+fn detects_duplicates_and_unused_media_accurately() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Exact same content stored in two different folders (reclaimable bytes = 50_000)
+    let copy1 = write_deterministic_file(&tmp.path().join("disk_a/music.wav"), 50_000, 9);
+    let copy2 = write_deterministic_file(&tmp.path().join("disk_b/music_dup.wav"), 50_000, 9);
+
+    // Different content but same filename collision
+    let logo1 = write_deterministic_file(&tmp.path().join("v1/logo.png"), 4_000, 11);
+    let logo2 = write_deterministic_file(&tmp.path().join("v2/logo.png"), 4_500, 12);
+
+    let specs = vec![
+        // Exact-path duplicate pair (ids 1 and 2 point to copy1)
+        TestMediaSpec {
+            id: "1".into(),
+            uid: "u-1".into(),
+            title: "Music A".into(),
+            actual_path: Some(copy1.display().to_string()),
+            file_path: Some(copy1.display().to_string()),
+            relative_path: None,
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: true,
+            bin_name: "Audio".into(),
+        },
+        TestMediaSpec {
+            id: "2".into(),
+            uid: "u-2".into(),
+            title: "Music A Imported Twice".into(),
+            actual_path: Some(copy1.display().to_string()),
+            file_path: Some(copy1.display().to_string()),
+            relative_path: None,
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: false,
+            bin_name: "Audio".into(),
+        },
+        // Identical content copy in another folder (unused!)
+        TestMediaSpec {
+            id: "3".into(),
+            uid: "u-3".into(),
+            title: "Music Backup Copy".into(),
+            actual_path: Some(copy2.display().to_string()),
+            file_path: Some(copy2.display().to_string()),
+            relative_path: None,
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: false,
+            bin_name: "AudioBackup".into(),
+        },
+        // Same filename collision
+        TestMediaSpec {
+            id: "4".into(),
+            uid: "u-4".into(),
+            title: "Logo Old".into(),
+            actual_path: Some(logo1.display().to_string()),
+            file_path: Some(logo1.display().to_string()),
+            relative_path: None,
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: true,
+            bin_name: "GFX".into(),
+        },
+        TestMediaSpec {
+            id: "5".into(),
+            uid: "u-5".into(),
+            title: "Logo New".into(),
+            actual_path: Some(logo2.display().to_string()),
+            file_path: Some(logo2.display().to_string()),
+            relative_path: None,
+            expected_size: None,
+            expected_partial_hash: None,
+            is_synthetic: false,
+            importer_id: None,
+            used_in_seq: false,
+            bin_name: "GFX".into(),
+        },
+    ];
+
+    let prproj = tmp.path().join("dups.prproj");
+    write_prproj(&prproj, &build_premiere_xml("Timeline", &specs, None), true);
+    let project = load_project(&prproj).expect("load");
+    let report = analyze_project(
+        &project,
+        &AnalyzeOptions {
+            include_cache: false,
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("analyze");
+
+    // Verify all 3 duplicate categories
+    assert!(report.duplicates.iter().any(|g| g.kind == DuplicateKind::ExactPath));
+    let content_dup = report
+        .duplicates
+        .iter()
+        .find(|g| g.kind == DuplicateKind::IdenticalContent)
+        .expect("identical content group");
+    assert_eq!(content_dup.reclaimable_bytes, 50_000);
+    assert!(
+        report
+            .duplicates
+            .iter()
+            .any(|g| g.kind == DuplicateKind::SameFilename && g.key == "logo.png")
+    );
+
+    // Verify unused media (ids 2, 3, 5)
+    let unused_ids: Vec<&str> = report
+        .unused_media
+        .iter()
+        .map(|u| u.object_id.as_str())
+        .collect();
+    assert_eq!(unused_ids.len(), 3);
+    assert!(unused_ids.contains(&"2"));
+    assert!(unused_ids.contains(&"3"));
+    assert!(unused_ids.contains(&"5"));
+}
+
+#[test]
+fn analyzes_media_cache_categories_and_project_local_folders() {
+    let tmp = TempDir::new().expect("tempdir");
+    let clip = write_deterministic_file(&tmp.path().join("footage/Broll_Cairo.mp4"), 10_000, 1);
+    let custom_cache = tmp.path().join("CustomAdobeCache");
+    let scratch_dir = tmp.path().join("CustomScratchPreviews");
+
+    // Populate custom cache with .cfa, .pek, .ims
+    write_deterministic_file(&custom_cache.join("Broll_Cairo_48000.cfa"), 120_000, 2);
+    write_deterministic_file(&custom_cache.join("Broll_Cairo.pek"), 15_000, 3);
+    write_deterministic_file(&custom_cache.join("UnrelatedClip.cfa"), 80_000, 4);
+    write_deterministic_file(&custom_cache.join("index.ims"), 5_000, 5);
+
+    // Project-local Premiere folders next to .prproj
+    write_deterministic_file(
+        &tmp.path().join("Adobe Premiere Pro Video Previews/seq1.mpeg"),
+        200_000,
+        6,
+    );
+    write_deterministic_file(
+        &tmp.path().join("Adobe Premiere Pro Auto-Save/proj-1.prproj"),
+        30_000,
+        7,
+    );
+    write_deterministic_file(&scratch_dir.join("render_01.mov"), 150_000, 8);
+
+    let specs = vec![TestMediaSpec {
+        id: "1".into(),
+        uid: "u-1".into(),
+        title: "Broll Cairo".into(),
+        actual_path: Some(clip.display().to_string()),
+        file_path: Some(clip.display().to_string()),
+        relative_path: None,
+        expected_size: None,
+        expected_partial_hash: None,
+        is_synthetic: false,
+        importer_id: None,
+        used_in_seq: true,
+        bin_name: "Footage".into(),
+    }];
+
+    let prproj = tmp.path().join("cache_proj.prproj");
+    write_prproj(
+        &prproj,
+        &build_premiere_xml("Main", &specs, Some(&scratch_dir.display().to_string())),
+        true,
+    );
+    let project = load_project(&prproj).expect("load");
+
+    let cache = analyze_media_cache(
+        Some(&project),
+        &CacheScanOptions {
+            include_default_os_paths: false,
+            custom_dirs: vec![custom_cache],
+        },
+    );
+
+    assert_eq!(cache.total_files, 7);
+    assert_eq!(cache.total_bytes, 120_000 + 15_000 + 80_000 + 5_000 + 200_000 + 30_000 + 150_000);
+    // Broll_Cairo matched in .cfa + .pek = 2 files, 135_000 bytes
+    assert_eq!(cache.project_matched_files, 2);
+    assert_eq!(cache.project_matched_bytes, 135_000);
+    assert!(
+        cache
+            .categories
+            .iter()
+            .any(|c| c.category == CacheCategory::ConformedAudio && c.total_bytes == 200_000)
+    );
+    assert!(
+        cache
+            .categories
+            .iter()
+            .any(|c| c.category == CacheCategory::VideoPreviews && c.total_bytes == 350_000)
+    );
+    assert!(
+        cache
+            .categories
+            .iter()
+            .any(|c| c.category == CacheCategory::AutoSave && c.total_bytes == 30_000)
+    );
+}
+
+#[test]
+fn safe_non_destructive_repair_preserves_original_creates_verified_backup_and_fixes_all_paths() {
+    let tmp = TempDir::new().expect("tempdir");
+    let media_dir = tmp.path().join("RelinkPool");
+    // Include `&` and Arabic characters to test XML escaping + UTF-8 round-trip!
+    let recovered = write_deterministic_file(
+        &media_dir.join("R&D_مشهد_01.mp4"),
+        45_000,
+        55,
+    );
+
+    let specs = vec![TestMediaSpec {
+        id: "42".into(),
+        uid: "u-42".into(),
+        title: "R&D Scene".into(),
+        actual_path: Some(r"Z:\DeadDrive\R&D_مشهد_01.mp4".into()),
+        file_path: Some(r"Z:\DeadDrive\R&D_مشهد_01.mp4".into()),
+        relative_path: Some(String::new()),
+        expected_size: None,
+        expected_partial_hash: None,
+        is_synthetic: false,
+        importer_id: None,
+        used_in_seq: true,
+        bin_name: "Main".into(),
+    }];
+
+    let prproj = tmp.path().join("commercial.prproj");
+    write_prproj(&prproj, &build_premiere_xml("Master", &specs, None), true);
+    let orig_hash_before = compute_full_hash(&prproj).expect("hash before");
+
+    let project = load_project(&prproj).expect("load");
+    let report = analyze_project(
+        &project,
+        &AnalyzeOptions {
+            search_dirs: vec![media_dir],
+            include_cache: false,
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("analyze");
+
+    let actions = actions_from_report(&report, MatchConfidence::High);
+    assert_eq!(actions.len(), 1);
+
+    // 1. Refuse overwriting the original file!
+    let unsafe_err = build_repair_plan(
+        &project,
+        actions.clone(),
+        Some(prproj.clone()),
+        None,
+        false,
+    )
+    .expect_err("must refuse overwriting original");
+    assert!(matches!(unsafe_err, ProjMedicError::UnsafeOutputPath { .. }));
+
+    // 2. Dry-run writes nothing.
+    let dry_out = tmp.path().join("dry_repaired.prproj");
+    let dry_plan = build_repair_plan(&project, actions.clone(), Some(dry_out.clone()), None, true)
+        .expect("dry plan");
+    let dry_outcome = execute_repair(&project, &dry_plan).expect("dry run");
+    assert!(dry_outcome.dry_run);
+    assert!(dry_outcome.verified_ok);
+    assert!(!dry_out.exists());
+    assert!(dry_outcome.backup_path.is_none());
+
+    // 3. Execute real safe repair with backup.
+    let backup_dir = tmp.path().join("backups");
+    let repaired_out = tmp.path().join("commercial_repaired.prproj");
+    let plan = build_repair_plan(
+        &project,
+        actions,
+        Some(repaired_out.clone()),
+        Some(&backup_dir),
+        false,
+    )
+    .expect("real plan");
+    let outcome = execute_repair(&project, &plan).expect("execute repair");
+
+    assert!(!outcome.dry_run);
+    assert!(outcome.verified_ok);
+    assert_eq!(outcome.applied_actions.len(), 1);
+    assert!(outcome.xml_tags_updated >= 2);
+
+    // Original file must remain 100% byte-for-byte identical.
+    let orig_hash_after = compute_full_hash(&prproj).expect("hash after");
+    assert_eq!(orig_hash_before, orig_hash_after);
+
+    // Verified backup must exist and match original hash.
+    let bpath = outcome.backup_path.as_ref().expect("backup path");
+    assert!(bpath.is_file());
+    assert_eq!(
+        compute_full_hash(bpath).expect("backup hash"),
+        orig_hash_before
+    );
+
+    // Repaired project must be gzipped, preserve untouched CDATA blob verbatim, and have 0 offline media!
+    let repaired_proj = load_project(&repaired_out).expect("load repaired");
+    assert!(repaired_proj.was_gzipped);
+    assert!(repaired_proj.raw_xml.contains("KEEP_EXACT_BYTES_12345 & <raw>"));
+    assert_eq!(
+        repaired_proj.media_items[0].actual_media_file_path.as_deref(),
+        Some(recovered.canonicalize().expect("canon").to_string_lossy().as_ref())
+    );
+
+    let reanalyzed = analyze_project(
+        &repaired_proj,
+        &AnalyzeOptions {
+            include_cache: false,
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("reanalyze repaired");
+    assert_eq!(reanalyzed.summary.offline_media, 0);
+    assert_eq!(reanalyzed.summary.online_media, 1);
+
+    // 4. HTML & Markdown exports in both English (LTR) and Arabic (RTL).
+    let html_en = render_html(&report, Some(&outcome), Language::En);
+    assert!(html_en.contains(r#"lang="en" dir="ltr""#));
+    assert!(html_en.contains("R&amp;D_مشهد_01.mp4"));
+
+    let html_ar = render_html(&report, Some(&outcome), Language::Ar);
+    assert!(html_ar.contains(r#"lang="ar" dir="rtl""#));
+    assert!(html_ar.contains("تقرير فحص مشروع أدوبي بريمير برو"));
+    assert!(html_ar.contains("سجل الإصلاح الآمن غير المتلف"));
+
+    let md_en = render_markdown(&report, Some(&outcome), Language::En);
+    assert!(md_en.contains("ProjMedic"));
+    assert!(md_en.contains("Safe Non-Destructive Repair Audit"));
+
+    let md_ar = render_markdown(&report, Some(&outcome), Language::Ar);
+    assert!(md_ar.contains("الوسائط المفقودة"));
+    assert!(md_ar.contains("تم التحقق بنجاح"));
+}
+
+#[test]
+fn handles_nested_sequences_cyclic_refs_and_escapes_html_xss() {
+    let tmp = TempDir::new().expect("tempdir");
+    let nested_clip = write_deterministic_file(&tmp.path().join("nested_clip.mov"), 8_000, 3);
+
+    // Custom Premiere XML featuring:
+    // - Master Sequence -> Nested Sequence -> TrackItem -> Media (must be marked USED)
+    // - Intentional reference cycle between TrackItem & SubClip (must NOT infinite-loop!)
+    // - Untrusted `<script>` payload in a clip title and filename (must be HTML-escaped!)
+    let xml = format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Media ObjectID="10" ObjectUID="u-nested">
+    <Title>Nested Clip</Title>
+    <ActualMediaFilePath>{nested}</ActualMediaFilePath>
+    <FilePath>{nested}</FilePath>
+  </Media>
+  <Media ObjectID="11" ObjectUID="u-xss">
+    <Title>&lt;script&gt;alert(1)&lt;/script&gt;</Title>
+    <ActualMediaFilePath>/missing/&lt;img src=x&gt;.mp4</ActualMediaFilePath>
+    <FilePath/>
+  </Media>
+  <VideoMediaSource ObjectID="20"><Media ObjectURef="u-nested"/></VideoMediaSource>
+  <VideoClip ObjectID="21"><Source ObjectRef="20"/></VideoClip>
+  <SubClip ObjectID="22"><Clip ObjectRef="21"/><LoopBack ObjectRef="23"/></SubClip>
+  <VideoClipTrackItem ObjectID="23"><SubClip ObjectRef="22"/></VideoClipTrackItem>
+  <Sequence ObjectID="30"><Name>Inner Sequence</Name><TrackItem ObjectRef="23"/></Sequence>
+  <Sequence ObjectID="31"><Name>Master Sequence</Name><Nested ObjectRef="30"/></Sequence>
+</PremiereData>
+"#,
+        nested = quick_xml::escape::escape(nested_clip.display().to_string())
+    );
+
+    let prproj = tmp.path().join("nested_cycle.prproj");
+    write_prproj(&prproj, &xml, true);
+
+    let project = load_project(&prproj).expect("load nested cyclic project");
+    let report = analyze_project(
+        &project,
+        &AnalyzeOptions {
+            include_cache: false,
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("analyze nested");
+
+    // Nested clip is reachable from BOTH Inner Sequence and Master Sequence!
+    let m10 = report.media.iter().find(|m| m.object_id == "10").expect("10");
+    assert!(m10.used_in_sequences.contains(&"Inner Sequence".to_owned()));
+    assert!(m10.used_in_sequences.contains(&"Master Sequence".to_owned()));
+    // Only id 11 is unused
+    assert_eq!(report.unused_media.len(), 1);
+    assert_eq!(report.unused_media[0].object_id, "11");
+
+    // HTML report must escape <script> and <img src=x> cleanly!
+    let html = render_html(&report, None, Language::En);
+    assert!(!html.contains("<script>alert(1)</script>"));
+    assert!(!html.contains("<img src=x>"));
+    assert!(html.contains("&lt;img src=x&gt;.mp4"));
+
+    // Repairing a self-closing <FilePath/> expands cleanly into <FilePath>...</FilePath>
+    let repaired = tmp.path().join("nested_repaired.prproj");
+    let plan = build_repair_plan(
+        &project,
+        vec![projmedic::core::model::RelinkAction {
+            object_id: "11".into(),
+            original_path: "/missing/<img src=x>.mp4".into(),
+            new_path: nested_clip,
+            confidence: MatchConfidence::Exact,
+            reasons: Vec::new(),
+        }],
+        Some(repaired.clone()),
+        None,
+        false,
+    )
+    .expect("plan");
+    let outcome = execute_repair(&project, &plan).expect("repair self-closing tag");
+    assert!(outcome.verified_ok);
+    assert_eq!(outcome.xml_tags_updated, 2);
+}

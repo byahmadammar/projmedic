@@ -1,0 +1,69 @@
+[package]
+name = "projmedic"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Fast offline Adobe Premiere Pro (.prproj) inspector, smart relinker, cache analyzer, and safe non-destructive repair tool with CLI and Arabic RTL egui GUI"
+license = "MIT"
+readme = "README.md"
+keywords = ["premiere", "prproj", "video-editing", "cli", "egui"]
+categories = ["command-line-utilities", "multimedia::video", "gui"]
+
+[features]
+default = ["gui"]
+gui = ["dep:eframe", "dep:egui", "dep:rfd", "dep:unicode-bidi"]
+
+[[bin]]
+name = "projmedic"
+path = "src/main.rs"
+
+[[bin]]
+name = "projmedic-gui"
+path = "src/bin/projmedic-gui.rs"
+required-features = ["gui"]
+
+[dependencies]
+anyhow = "1.0"
+blake3 = "1.8"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", features = ["derive"] }
+comfy-table = "8.0"
+dirs = "7.0"
+flate2 = "1.1"
+quick-xml = "0.43"
+rayon = "1.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.20"
+thiserror = "2.0"
+walkdir = "3.1"
+
+# GUI dependencies (enabled by default via the `gui` feature)
+eframe = { version = "0.38.1", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "glow",
+    "system_fonts",
+    "wayland",
+    "x11",
+], optional = true }
+egui = { version = "0.38.1", optional = true }
+rfd = { version = "0.18.0", optional = true }
+unicode-bidi = { version = "0.3", optional = true }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+too_many_lines = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+struct_excessive_bools = "allow"
