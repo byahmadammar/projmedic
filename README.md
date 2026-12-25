@@ -1,10 +1,24 @@
-# ProjMedic v1.0
+<p align="center">
+  <img src="assets/banner.svg" alt="ProjMedic — Offline Adobe Premiere Pro (.prproj) Inspector &amp; Safe Repair Toolkit" width="100%" />
+</p>
 
-**Offline Adobe Premiere Pro (`.prproj`) Inspector, Smart Relinker, Media Cache Analyzer & Safe Repair Toolkit**
+<p align="center">
+  <strong>Offline Adobe Premiere Pro (<code>.prproj</code>) inspector, smart relinker, media cache analyzer &amp; safe non-destructive repair toolkit — fast Rust CLI + native <code>egui</code> GUI with Arabic RTL.</strong><br/>
+  <strong>أداة سريعة بلغة Rust لفحص وإصلاح مشاريع أدوبي بريمير برو (<code>.prproj</code>) دون فتح البرنامج — بواجهة سطر أوامر وواجهة رسومية (<code>egui</code>) تدعم العربية الكاملة (RTL).</strong>
+</p>
 
-**أداة سريعة لفحص وإصلاح مشاريع أدوبي بريمير برو (`.prproj`) دون فتح البرنامج — بواجهة سطر أوامر (CLI) وواجهة رسومية (`egui`) تدعم العربية الكاملة (RTL)**
+<p align="center">
+  <a href="https://www.rust-lang.org"><img src="https://img.shields.io/badge/Rust-1.95%2B-orange?style=for-the-badge&logo=rust&logoColor=white" alt="Rust 1.95+" /></a>
+  <a href="#license"><img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-yellow?style=for-the-badge" alt="License: MIT / Apache-2.0" /></a>
+  <a href="https://github.com/byahmadammar/projmedic/actions"><img src="https://img.shields.io/github/actions/workflow/status/byahmadammar/projmedic/ci.yml?style=for-the-badge&label=CI" alt="CI Status" /></a>
+  <a href="#-العربية"><img src="https://img.shields.io/badge/egui_GUI-Arabic_RTL-38bdf8?style=for-the-badge" alt="egui GUI Arabic RTL" /></a>
+  <a href="#verification--quality"><img src="https://img.shields.io/badge/Clippy-0%20warnings-22c55e?style=for-the-badge" alt="Clippy 0 warnings" /></a>
+  <a href="Cargo.toml"><img src="https://img.shields.io/badge/unsafe-forbid-10b981?style=for-the-badge" alt="unsafe forbid" /></a>
+</p>
 
-[English](#-english) • [العربية](#-العربية)
+<p align="center">
+  <strong>Language / اللغة:</strong> <a href="#-english">English</a> · <a href="#-العربية">العربية</a>
+</p>
 
 ---
 
@@ -278,4 +292,4 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 
 ## License
 
-MIT
+Dual-licensed under [MIT](https://opensource.org/licenses/MIT) or [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0), at your option.
