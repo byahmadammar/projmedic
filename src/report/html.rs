@@ -223,13 +223,16 @@ tr:last-child td {{ border-bottom: none; }}
         }),
         comp_sz = escape_html(&fmt_bytes(report.compressed_size_bytes, lang)),
         xml_sz = escape_html(&fmt_bytes(report.xml_size_bytes, lang)),
-        ver_span = report.premiere_version.as_ref().map_or_else(String::new, |v| {
-            format!(
-                "<span><strong>{}:</strong> {}</span>",
-                escape_html(l.premiere_version),
-                escape_html(v)
-            )
-        }),
+        ver_span = report
+            .premiere_version
+            .as_ref()
+            .map_or_else(String::new, |v| {
+                format!(
+                    "<span><strong>{}:</strong> {}</span>",
+                    escape_html(l.premiere_version),
+                    escape_html(v)
+                )
+            }),
         lbl_health = escape_html(l.health_score),
     );
 
@@ -378,17 +381,14 @@ tr:last-child td {{ border-bottom: none; }}
             escape_html(l.col_original_path),
         );
         for group in &report.duplicates {
-            let paths = group
-                .entries
-                .iter()
-                .fold(String::new(), |mut acc, e| {
-                    let _ = write!(
-                        acc,
-                        r#"<div><span class="path">{}</span></div>"#,
-                        escape_html(&e.path)
-                    );
-                    acc
-                });
+            let paths = group.entries.iter().fold(String::new(), |mut acc, e| {
+                let _ = write!(
+                    acc,
+                    r#"<div><span class="path">{}</span></div>"#,
+                    escape_html(&e.path)
+                );
+                acc
+            });
             let _ = writeln!(
                 html,
                 r#"<tr><td><span class="badge b-med">{}</span></td><td>{}</td><td>{}</td><td>{}</td></tr>"#,
@@ -544,7 +544,11 @@ tr:last-child td {{ border-bottom: none; }}
             html,
             r#"<span><strong>{}:</strong> <span class="badge {}">{}</span></span>"#,
             escape_html(l.repair_verified),
-            if outcome.verified_ok { "b-exact" } else { "b-low" },
+            if outcome.verified_ok {
+                "b-exact"
+            } else {
+                "b-low"
+            },
             escape_html(if outcome.verified_ok {
                 l.status_yes
             } else {

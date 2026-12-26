@@ -56,9 +56,7 @@ pub fn normalize_media_stem(stem_lower: &str) -> String {
             && s.ends_with(')')
         {
             let inner = s[idx + 1..s.len() - 1].trim();
-            if !inner.is_empty()
-                && (inner.chars().all(|c| c.is_ascii_digit()) || inner == "copy")
-            {
+            if !inner.is_empty() && (inner.chars().all(|c| c.is_ascii_digit()) || inner == "copy") {
                 s.truncate(idx);
                 s = s.trim_end().to_owned();
             }

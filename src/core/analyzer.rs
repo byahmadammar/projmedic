@@ -12,9 +12,7 @@ use crate::core::model::{
     FingerprintEntry, MatchConfidence, MediaItem, MediaStatus, PremiereProject, ProjectFingerprint,
     ProjectSummary, UnusedMediaItem,
 };
-use crate::core::path_utils::{
-    extract_file_name, normalize_path_key, resolve_existing_media_path,
-};
+use crate::core::path_utils::{extract_file_name, normalize_path_key, resolve_existing_media_path};
 use crate::core::relink::{prepare_index_hashes_for_offline, suggest_relinks};
 use crate::core::scanner::MediaIndex;
 
@@ -86,16 +84,10 @@ pub fn analyze_project(
                 let (size_bytes, partial_hash) = if options.compute_online_hashes {
                     match compute_partial_hash(&existing) {
                         Ok((sz, h)) => (sz, Some(h)),
-                        Err(_) => (
-                            std::fs::metadata(&existing).map_or(0, |m| m.len()),
-                            None,
-                        ),
+                        Err(_) => (std::fs::metadata(&existing).map_or(0, |m| m.len()), None),
                     }
                 } else {
-                    (
-                        std::fs::metadata(&existing).map_or(0, |m| m.len()),
-                        None,
-                    )
+                    (std::fs::metadata(&existing).map_or(0, |m| m.len()), None)
                 };
                 (
                     idx,
@@ -260,10 +252,10 @@ pub fn build_project_fingerprint(project: &PremiereProject) -> ProjectFingerprin
         })
         .collect();
 
-    let project_name = project
-        .source_path
-        .file_name()
-        .map_or_else(|| "project.prproj".to_owned(), |n| n.to_string_lossy().into_owned());
+    let project_name = project.source_path.file_name().map_or_else(
+        || "project.prproj".to_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
 
     ProjectFingerprint {
         schema_version: 1,
@@ -335,8 +327,8 @@ fn detect_duplicates(media: &[AnalyzedMediaItem]) -> Vec<DuplicateGroup> {
     for m in &non_synth {
         let key = match &m.status {
             MediaStatus::Online { resolved_path, .. } => {
-                let canon = std::fs::canonicalize(resolved_path)
-                    .unwrap_or_else(|_| resolved_path.clone());
+                let canon =
+                    std::fs::canonicalize(resolved_path).unwrap_or_else(|_| resolved_path.clone());
                 normalize_path_key(&canon.to_string_lossy())
             }
             MediaStatus::Offline | MediaStatus::Synthetic => normalize_path_key(&m.original_path),
@@ -375,8 +367,8 @@ fn detect_duplicates(media: &[AnalyzedMediaItem]) -> Vec<DuplicateGroup> {
         } = &m.status
             && *size_bytes > 0
         {
-            let canon = std::fs::canonicalize(resolved_path)
-                .unwrap_or_else(|_| resolved_path.clone());
+            let canon =
+                std::fs::canonicalize(resolved_path).unwrap_or_else(|_| resolved_path.clone());
             by_size_partial
                 .entry((*size_bytes, ph.clone()))
                 .or_default()
@@ -400,7 +392,8 @@ fn detect_duplicates(media: &[AnalyzedMediaItem]) -> Vec<DuplicateGroup> {
             .filter_map(|p| compute_full_hash(&p).ok().map(|h| (p, h)))
             .collect();
 
-        let mut by_full_hash: BTreeMap<String, Vec<(&AnalyzedMediaItem, PathBuf)>> = BTreeMap::new();
+        let mut by_full_hash: BTreeMap<String, Vec<(&AnalyzedMediaItem, PathBuf)>> =
+            BTreeMap::new();
         for (m, canon) in candidates {
             if let Some(full_hash) = path_hashes.get(&canon) {
                 by_full_hash
@@ -424,7 +417,10 @@ fn detect_duplicates(media: &[AnalyzedMediaItem]) -> Vec<DuplicateGroup> {
                 key: full_hash[..16.min(full_hash.len())].to_owned(),
                 file_size_bytes: Some(size_bytes),
                 reclaimable_bytes: reclaimable,
-                entries: list.into_iter().map(|(m, _)| to_duplicate_entry(m)).collect(),
+                entries: list
+                    .into_iter()
+                    .map(|(m, _)| to_duplicate_entry(m))
+                    .collect(),
             });
         }
     }
@@ -491,7 +487,9 @@ fn to_duplicate_entry(m: &AnalyzedMediaItem) -> DuplicateEntry {
         object_id: m.object_id.clone(),
         title: m.title.clone(),
         path: match &m.status {
-            MediaStatus::Online { resolved_path, .. } => resolved_path.to_string_lossy().into_owned(),
+            MediaStatus::Online { resolved_path, .. } => {
+                resolved_path.to_string_lossy().into_owned()
+            }
             MediaStatus::Offline | MediaStatus::Synthetic => m.original_path.clone(),
         },
         is_online: m.is_online(),
@@ -515,10 +513,7 @@ fn compute_summary(
     let online_media = media.iter().filter(|m| m.is_online()).count();
     let offline_media = missing.len();
 
-    let offline_with_suggestions = missing
-        .iter()
-        .filter(|m| !m.suggestions.is_empty())
-        .count();
+    let offline_with_suggestions = missing.iter().filter(|m| !m.suggestions.is_empty()).count();
     let offline_high_confidence = missing
         .iter()
         .filter(|m| {
@@ -536,7 +531,8 @@ fn compute_summary(
             ..
         } = &m.status
         {
-            let key = std::fs::canonicalize(resolved_path).unwrap_or_else(|_| resolved_path.clone());
+            let key =
+                std::fs::canonicalize(resolved_path).unwrap_or_else(|_| resolved_path.clone());
             if unique_online_paths.insert(key) {
                 total_online_bytes = total_online_bytes.saturating_add(*size_bytes);
             }

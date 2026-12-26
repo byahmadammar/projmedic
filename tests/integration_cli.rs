@@ -54,7 +54,11 @@ fn cli_inspect_repair_cache_report_and_fingerprint_end_to_end() {
     ];
 
     let prproj = tmp.path().join("docu.prproj");
-    write_prproj(&prproj, &build_premiere_xml("Docu Main", &specs, None), true);
+    write_prproj(
+        &prproj,
+        &build_premiere_xml("Docu Main", &specs, None),
+        true,
+    );
 
     // 1. CLI inspect --format json
     let inspect_out = projmedic_cmd()
@@ -202,7 +206,10 @@ fn cli_inspect_repair_cache_report_and_fingerprint_end_to_end() {
     let repair_json: serde_json::Value =
         serde_json::from_slice(&repair_out.stdout).expect("valid repair json");
     assert_eq!(repair_json["verified_ok"], true);
-    assert_eq!(repair_json["applied_actions"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        repair_json["applied_actions"].as_array().map(Vec::len),
+        Some(1)
+    );
     assert_eq!(
         repair_json["applied_actions"][0]["new_path"].as_str(),
         Some(found_clip.to_str().expect("found path"))

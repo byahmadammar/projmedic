@@ -7,7 +7,9 @@ use projmedic::core::analyzer::{AnalyzeOptions, analyze_project, build_project_f
 use projmedic::core::cache::{CacheScanOptions, analyze_media_cache};
 use projmedic::core::error::ProjMedicError;
 use projmedic::core::hash::{compute_full_hash, compute_partial_hash, save_fingerprint};
-use projmedic::core::model::{CacheCategory, DuplicateKind, Language, MatchConfidence, MatchReason};
+use projmedic::core::model::{
+    CacheCategory, DuplicateKind, Language, MatchConfidence, MatchReason,
+};
 use projmedic::core::prproj::load_project;
 use projmedic::core::repair::{actions_from_report, build_repair_plan, execute_repair};
 use projmedic::report::html::render_html;
@@ -61,7 +63,10 @@ fn parses_gzipped_and_plain_prproj_and_excludes_synthetic_media() {
 
     assert!(proj_gz.was_gzipped);
     assert!(!proj_plain.was_gzipped);
-    assert_eq!(proj_gz.premiere_version.as_deref(), Some("PremiereData v3 / Project v41"));
+    assert_eq!(
+        proj_gz.premiere_version.as_deref(),
+        Some("PremiereData v3 / Project v41")
+    );
     assert_eq!(proj_gz.sequences.len(), 1);
     assert_eq!(proj_gz.sequences[0].name, "Main Edit");
     assert_eq!(proj_gz.media_items.len(), 2);
@@ -103,15 +108,13 @@ fn smart_relink_handles_filename_path_suffix_partial_hash_proxy_and_arabic_names
     let search_root = tmp.path().join("RecoveredDrive");
 
     // 1. Unique exact filename (Arabic Unicode filename!)
-    let arabic_recovered = write_deterministic_file(
-        &search_root.join("المونتاج/مشهد_رئيسي.mov"),
-        40_000,
-        10,
-    );
+    let arabic_recovered =
+        write_deterministic_file(&search_root.join("المونتاج/مشهد_رئيسي.mov"), 40_000, 10);
 
     // 2. Ambiguous camera filenames (C0001.MP4 in CamA and CamB) -> disambiguated by parent path suffix!
     let cam_a = write_deterministic_file(&search_root.join("ShootDay2/CamA/C0001.MP4"), 60_000, 21);
-    let _cam_b = write_deterministic_file(&search_root.join("ShootDay2/CamB/C0001.MP4"), 60_000, 22);
+    let _cam_b =
+        write_deterministic_file(&search_root.join("ShootDay2/CamB/C0001.MP4"), 60_000, 22);
 
     // 3. Large renamed file (> 300 KiB) matched purely by size + partial BLAKE3 hash via sidecar fingerprint!
     let renamed_target = write_deterministic_file(
@@ -205,13 +208,21 @@ fn smart_relink_handles_filename_path_suffix_partial_hash_proxy_and_arabic_names
     assert_eq!(report.missing_media.len(), 4);
 
     // 1. Arabic unique filename match
-    let m101 = report.missing_media.iter().find(|m| m.object_id == "101").expect("101");
+    let m101 = report
+        .missing_media
+        .iter()
+        .find(|m| m.object_id == "101")
+        .expect("101");
     let best101 = m101.best_suggestion().expect("suggestion 101");
     assert_eq!(best101.candidate_path, arabic_recovered);
     assert!(best101.confidence >= MatchConfidence::High);
 
     // 2. Ambiguous C0001.MP4 disambiguated to CamA
-    let m102 = report.missing_media.iter().find(|m| m.object_id == "102").expect("102");
+    let m102 = report
+        .missing_media
+        .iter()
+        .find(|m| m.object_id == "102")
+        .expect("102");
     assert_eq!(m102.suggestions.len(), 2);
     assert_eq!(m102.suggestions[0].candidate_path, cam_a);
     assert!(m102.suggestions[0].score > m102.suggestions[1].score);
@@ -221,7 +232,11 @@ fn smart_relink_handles_filename_path_suffix_partial_hash_proxy_and_arabic_names
     )));
 
     // 3. Renamed large file matched by partial hash + size -> Exact (100%)
-    let m103 = report.missing_media.iter().find(|m| m.object_id == "103").expect("103");
+    let m103 = report
+        .missing_media
+        .iter()
+        .find(|m| m.object_id == "103")
+        .expect("103");
     let best103 = m103.best_suggestion().expect("suggestion 103");
     assert_eq!(best103.candidate_path, renamed_target);
     assert_eq!(best103.confidence, MatchConfidence::Exact);
@@ -230,7 +245,11 @@ fn smart_relink_handles_filename_path_suffix_partial_hash_proxy_and_arabic_names
     assert!(best103.reasons.contains(&MatchReason::ExactSizeMatch));
 
     // 4. Stem/proxy match
-    let m104 = report.missing_media.iter().find(|m| m.object_id == "104").expect("104");
+    let m104 = report
+        .missing_media
+        .iter()
+        .find(|m| m.object_id == "104")
+        .expect("104");
     let best104 = m104.best_suggestion().expect("suggestion 104");
     assert_eq!(best104.candidate_path, proxy_cand);
     assert!(best104.reasons.contains(&MatchReason::NormalizedStemMatch));
@@ -394,7 +413,12 @@ fn detects_duplicates_and_unused_media_accurately() {
     .expect("analyze");
 
     // Verify all 3 duplicate categories
-    assert!(report.duplicates.iter().any(|g| g.kind == DuplicateKind::ExactPath));
+    assert!(
+        report
+            .duplicates
+            .iter()
+            .any(|g| g.kind == DuplicateKind::ExactPath)
+    );
     let content_dup = report
         .duplicates
         .iter()
@@ -435,12 +459,14 @@ fn analyzes_media_cache_categories_and_project_local_folders() {
 
     // Project-local Premiere folders next to .prproj
     write_deterministic_file(
-        &tmp.path().join("Adobe Premiere Pro Video Previews/seq1.mpeg"),
+        &tmp.path()
+            .join("Adobe Premiere Pro Video Previews/seq1.mpeg"),
         200_000,
         6,
     );
     write_deterministic_file(
-        &tmp.path().join("Adobe Premiere Pro Auto-Save/proj-1.prproj"),
+        &tmp.path()
+            .join("Adobe Premiere Pro Auto-Save/proj-1.prproj"),
         30_000,
         7,
     );
@@ -478,7 +504,10 @@ fn analyzes_media_cache_categories_and_project_local_folders() {
     );
 
     assert_eq!(cache.total_files, 7);
-    assert_eq!(cache.total_bytes, 120_000 + 15_000 + 80_000 + 5_000 + 200_000 + 30_000 + 150_000);
+    assert_eq!(
+        cache.total_bytes,
+        120_000 + 15_000 + 80_000 + 5_000 + 200_000 + 30_000 + 150_000
+    );
     // Broll_Cairo matched in .cfa + .pek = 2 files, 135_000 bytes
     assert_eq!(cache.project_matched_files, 2);
     assert_eq!(cache.project_matched_bytes, 135_000);
@@ -507,11 +536,7 @@ fn safe_non_destructive_repair_preserves_original_creates_verified_backup_and_fi
     let tmp = TempDir::new().expect("tempdir");
     let media_dir = tmp.path().join("RelinkPool");
     // Include `&` and Arabic characters to test XML escaping + UTF-8 round-trip!
-    let recovered = write_deterministic_file(
-        &media_dir.join("R&D_مشهد_01.mp4"),
-        45_000,
-        55,
-    );
+    let recovered = write_deterministic_file(&media_dir.join("R&D_مشهد_01.mp4"), 45_000, 55);
 
     let specs = vec![TestMediaSpec {
         id: "42".into(),
@@ -547,15 +572,13 @@ fn safe_non_destructive_repair_preserves_original_creates_verified_backup_and_fi
     assert_eq!(actions.len(), 1);
 
     // 1. Refuse overwriting the original file!
-    let unsafe_err = build_repair_plan(
-        &project,
-        actions.clone(),
-        Some(prproj.clone()),
-        None,
-        false,
-    )
-    .expect_err("must refuse overwriting original");
-    assert!(matches!(unsafe_err, ProjMedicError::UnsafeOutputPath { .. }));
+    let unsafe_err =
+        build_repair_plan(&project, actions.clone(), Some(prproj.clone()), None, false)
+            .expect_err("must refuse overwriting original");
+    assert!(matches!(
+        unsafe_err,
+        ProjMedicError::UnsafeOutputPath { .. }
+    ));
 
     // 2. Dry-run writes nothing.
     let dry_out = tmp.path().join("dry_repaired.prproj");
@@ -600,10 +623,22 @@ fn safe_non_destructive_repair_preserves_original_creates_verified_backup_and_fi
     // Repaired project must be gzipped, preserve untouched CDATA blob verbatim, and have 0 offline media!
     let repaired_proj = load_project(&repaired_out).expect("load repaired");
     assert!(repaired_proj.was_gzipped);
-    assert!(repaired_proj.raw_xml.contains("KEEP_EXACT_BYTES_12345 & <raw>"));
+    assert!(
+        repaired_proj
+            .raw_xml
+            .contains("KEEP_EXACT_BYTES_12345 & <raw>")
+    );
     assert_eq!(
-        repaired_proj.media_items[0].actual_media_file_path.as_deref(),
-        Some(recovered.canonicalize().expect("canon").to_string_lossy().as_ref())
+        repaired_proj.media_items[0]
+            .actual_media_file_path
+            .as_deref(),
+        Some(
+            recovered
+                .canonicalize()
+                .expect("canon")
+                .to_string_lossy()
+                .as_ref()
+        )
     );
 
     let reanalyzed = analyze_project(
@@ -683,9 +718,16 @@ fn handles_nested_sequences_cyclic_refs_and_escapes_html_xss() {
     .expect("analyze nested");
 
     // Nested clip is reachable from BOTH Inner Sequence and Master Sequence!
-    let m10 = report.media.iter().find(|m| m.object_id == "10").expect("10");
+    let m10 = report
+        .media
+        .iter()
+        .find(|m| m.object_id == "10")
+        .expect("10");
     assert!(m10.used_in_sequences.contains(&"Inner Sequence".to_owned()));
-    assert!(m10.used_in_sequences.contains(&"Master Sequence".to_owned()));
+    assert!(
+        m10.used_in_sequences
+            .contains(&"Master Sequence".to_owned())
+    );
     // Only id 11 is unused
     assert_eq!(report.unused_media.len(), 1);
     assert_eq!(report.unused_media[0].object_id, "11");

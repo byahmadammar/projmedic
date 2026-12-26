@@ -32,10 +32,14 @@ pub enum ProjMedicError {
         message: String,
     },
 
-    #[error("File '{path}' does not appear to be an Adobe Premiere Pro project (<PremiereData> root missing)")]
+    #[error(
+        "File '{path}' does not appear to be an Adobe Premiere Pro project (<PremiereData> root missing)"
+    )]
     NotPremiereProject { path: PathBuf },
 
-    #[error("Refusing to overwrite original project '{source_path}' (output '{output_path}' resolves to the same file)")]
+    #[error(
+        "Refusing to overwrite original project '{source_path}' (output '{output_path}' resolves to the same file)"
+    )]
     UnsafeOutputPath {
         source_path: PathBuf,
         output_path: PathBuf,

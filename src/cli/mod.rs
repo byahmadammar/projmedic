@@ -418,10 +418,10 @@ fn cmd_fingerprint(args: FingerprintArgs) -> Result<()> {
             .project
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."));
-        let stem = args
-            .project
-            .file_stem()
-            .map_or_else(|| "project".to_owned(), |s| s.to_string_lossy().into_owned());
+        let stem = args.project.file_stem().map_or_else(
+            || "project".to_owned(),
+            |s| s.to_string_lossy().into_owned(),
+        );
         parent.join(format!("{stem}.projmedic.json"))
     });
 
@@ -456,7 +456,6 @@ fn write_text_file(path: &std::path::Path, content: &str) -> Result<()> {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
-    fs::write(path, content)
-        .with_context(|| format!("Failed to write file {}", path.display()))?;
+    fs::write(path, content).with_context(|| format!("Failed to write file {}", path.display()))?;
     Ok(())
 }

@@ -3,9 +3,7 @@ use std::fmt::Write as _;
 use comfy_table::presets::UTF8_FULL;
 use comfy_table::{Cell, Color, ContentArrangement, Table};
 
-use crate::core::model::{
-    AnalysisReport, CacheReport, Language, MatchConfidence, RepairOutcome,
-};
+use crate::core::model::{AnalysisReport, CacheReport, Language, MatchConfidence, RepairOutcome};
 use crate::report::i18n::{
     Labels, cache_category_label, confidence_label, duplicate_kind_label, fmt_bytes, join_reasons,
 };
@@ -164,7 +162,11 @@ pub fn format_analysis_terminal(report: &AnalysisReport, lang: Language) -> Stri
                         Cell::new(&item.original_path),
                         Cell::new(best.candidate_path.display().to_string()),
                         colored_cell(
-                            format!("{} ({}%)", confidence_label(best.confidence, lang), best.score),
+                            format!(
+                                "{} ({}%)",
+                                confidence_label(best.confidence, lang),
+                                best.score
+                            ),
                             color,
                         ),
                         Cell::new(join_reasons(&best.reasons, lang)),
@@ -294,7 +296,12 @@ pub fn format_cache_terminal(cache: &CacheReport, lang: Language) -> String {
     let _ = writeln!(out, "{cat_tbl}\n");
 
     let mut loc_tbl = styled_table();
-    loc_tbl.set_header(vec![l.col_location, l.col_files, l.col_size, l.col_original_path]);
+    loc_tbl.set_header(vec![
+        l.col_location,
+        l.col_files,
+        l.col_size,
+        l.col_original_path,
+    ]);
     for loc in &cache.scanned_locations {
         if !loc.exists && loc.file_count == 0 {
             continue;

@@ -1,11 +1,9 @@
 use std::collections::HashSet;
 
-use crate::core::model::{
-    IndexedFile, MatchConfidence, MatchReason, MediaItem, RelinkSuggestion,
-};
+use crate::core::model::{IndexedFile, MatchConfidence, MatchReason, MediaItem, RelinkSuggestion};
 use crate::core::path_utils::{
-    extensions_compatible, extract_file_name, extract_stem_and_ext_lower,
-    matching_parent_segments, normalize_media_stem,
+    extensions_compatible, extract_file_name, extract_stem_and_ext_lower, matching_parent_segments,
+    normalize_media_stem,
 };
 use crate::core::scanner::{MediaIndex, is_likely_cache_artifact};
 

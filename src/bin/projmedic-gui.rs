@@ -8,7 +8,11 @@ use projmedic::gui::{GuiLaunchConfig, launch};
 
 /// Direct desktop GUI launcher for `ProjMedic`.
 #[derive(Debug, Parser)]
-#[command(name = "projmedic-gui", version, about = "ProjMedic Desktop GUI (English LTR + Arabic RTL)")]
+#[command(
+    name = "projmedic-gui",
+    version,
+    about = "ProjMedic Desktop GUI (English LTR + Arabic RTL)"
+)]
 struct GuiCli {
     /// Optional .prproj project file to open immediately
     project: Option<PathBuf>,

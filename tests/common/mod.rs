@@ -102,7 +102,10 @@ pub fn build_premiere_xml(
     );
     for (b_idx, _bin_name) in bins.keys().enumerate() {
         let bin_id = 100 + b_idx;
-        let _ = writeln!(xml, "\t\t\t<Item Index=\"{b_idx}\" ObjectRef=\"{bin_id}\"/>");
+        let _ = writeln!(
+            xml,
+            "\t\t\t<Item Index=\"{b_idx}\" ObjectRef=\"{bin_id}\"/>"
+        );
     }
     xml.push_str("\t\t</Items>\n\t</RootProjectItem>\n");
 
@@ -221,9 +224,7 @@ pub fn build_premiere_xml(
     }
 
     // Sequence -> VideoTrackGroup -> VideoClipTrack -> VideoClipTrackItems
-    xml.push_str(
-        "\t<VideoClipTrack ObjectID=\"9002\" Version=\"1\">\n\t\t<TrackItems>\n",
-    );
+    xml.push_str("\t<VideoClipTrack ObjectID=\"9002\" Version=\"1\">\n\t\t<TrackItems>\n");
     for (idx, ti_id) in seq_track_item_ids.iter().enumerate() {
         let _ = writeln!(
             xml,

@@ -53,7 +53,11 @@ pub fn render_markdown(
     let _ = writeln!(out, "## {}\n", l.summary_heading);
     let _ = writeln!(out, "| Metric | Value |");
     let _ = writeln!(out, "| --- | --- |");
-    let _ = writeln!(out, "| {} | {} |", l.total_media, report.summary.total_media);
+    let _ = writeln!(
+        out,
+        "| {} | {} |",
+        l.total_media, report.summary.total_media
+    );
     let _ = writeln!(
         out,
         "| {} | {} ({}) |",
@@ -136,7 +140,10 @@ pub fn render_markdown(
             };
             let (sugg_path, conf_str, reasons_str) = match item.best_suggestion() {
                 Some(best) => (
-                    format!("`{}`", escape_code(&best.candidate_path.display().to_string())),
+                    format!(
+                        "`{}`",
+                        escape_code(&best.candidate_path.display().to_string())
+                    ),
                     format!(
                         "{} ({}%)",
                         confidence_label(best.confidence, lang),
@@ -252,7 +259,11 @@ pub fn render_markdown(
             );
 
             let _ = writeln!(out, "### {}\n", l.cache_categories);
-            let _ = writeln!(out, "| {} | {} | {} |", l.col_category, l.col_files, l.col_size);
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} |",
+                l.col_category, l.col_files, l.col_size
+            );
             let _ = writeln!(out, "| --- | --- | --- |");
             for cat in &cache.categories {
                 let _ = writeln!(

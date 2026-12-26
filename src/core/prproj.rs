@@ -258,7 +258,11 @@ pub fn parse_project_xml(
                     && nodes[owner_idx].name.is_none()
                     && matches!(
                         nodes[owner_idx].tag.as_str(),
-                        "Sequence" | "BinProjectItem" | "RootProjectItem" | "ClipProjectItem" | "MasterClip"
+                        "Sequence"
+                            | "BinProjectItem"
+                            | "RootProjectItem"
+                            | "ClipProjectItem"
+                            | "MasterClip"
                     )
                 {
                     active_text_target = Some((depth, TextFieldTarget::NodeName, String::new()));
@@ -295,7 +299,12 @@ pub fn parse_project_xml(
                         is_empty_element: true,
                         tag_name: tag_name.clone(),
                     };
-                    assign_media_path_field(&mut media_items[media_idx], &tag_name, String::new(), span);
+                    assign_media_path_field(
+                        &mut media_items[media_idx],
+                        &tag_name,
+                        String::new(),
+                        span,
+                    );
                 }
             }
             Event::Text(ref t) => {
@@ -524,8 +533,10 @@ pub fn parse_project_xml(
 fn attr_value(e: &BytesStart<'_>, key: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == key {
-            let decoded = unescape(attr.value.as_ref())
-                .map_or_else(|_| attr.value.as_ref().to_owned(), std::borrow::Cow::into_owned);
+            let decoded = unescape(attr.value.as_ref()).map_or_else(
+                |_| attr.value.as_ref().to_owned(),
+                std::borrow::Cow::into_owned,
+            );
             return Some(decoded);
         }
     }

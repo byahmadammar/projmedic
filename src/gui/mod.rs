@@ -41,9 +41,10 @@ pub fn configure_fonts(ctx: &egui::Context) {
         if path.is_file()
             && let Ok(bytes) = fs::read(path)
         {
-            fonts
-                .font_data
-                .insert("projmedic_arabic".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                "projmedic_arabic".to_owned(),
+                Arc::new(FontData::from_owned(bytes)),
+            );
 
             if let Some(prop) = fonts.families.get_mut(&FontFamily::Proportional) {
                 prop.insert(0, "projmedic_arabic".to_owned());
@@ -107,8 +108,14 @@ mod tests {
         });
         output.textures_delta.clear();
 
-        assert!(arabic_width > 20.0, "expected shaped Arabic text width > 20px, got {arabic_width}");
-        assert!(path_width > 20.0, "expected shaped LTR path width > 20px, got {path_width}");
+        assert!(
+            arabic_width > 20.0,
+            "expected shaped Arabic text width > 20px, got {arabic_width}"
+        );
+        assert!(
+            path_width > 20.0,
+            "expected shaped LTR path width > 20px, got {path_width}"
+        );
 
         // Verify light mode theme switches cleanly too.
         theme::apply_theme(&ctx, false);

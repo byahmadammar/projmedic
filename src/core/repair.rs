@@ -28,9 +28,10 @@ struct BytePatch {
 /// Computes the default non-destructive repaired output path (`<stem>_repaired.prproj`).
 pub fn default_output_path(source_path: &Path) -> PathBuf {
     let parent = source_path.parent().unwrap_or_else(|| Path::new("."));
-    let stem = source_path
-        .file_stem()
-        .map_or_else(|| "project".to_owned(), |s| s.to_string_lossy().into_owned());
+    let stem = source_path.file_stem().map_or_else(
+        || "project".to_owned(),
+        |s| s.to_string_lossy().into_owned(),
+    );
     let ext = source_path
         .extension()
         .map_or_else(|| "prproj".to_owned(), |e| e.to_string_lossy().into_owned());
@@ -42,9 +43,10 @@ pub fn default_backup_path(source_path: &Path, backup_dir: Option<&Path>) -> Pat
     let dir = backup_dir
         .or_else(|| source_path.parent())
         .unwrap_or_else(|| Path::new("."));
-    let stem = source_path
-        .file_stem()
-        .map_or_else(|| "project".to_owned(), |s| s.to_string_lossy().into_owned());
+    let stem = source_path.file_stem().map_or_else(
+        || "project".to_owned(),
+        |s| s.to_string_lossy().into_owned(),
+    );
     let ext = source_path
         .extension()
         .map_or_else(|| "prproj".to_owned(), |e| e.to_string_lossy().into_owned());
@@ -202,12 +204,11 @@ pub fn execute_repair(project: &PremiereProject, plan: &RepairPlan) -> Result<Re
     write_project_atomic(&plan.output_path, &patched_xml, plan.preserve_gzip)?;
 
     // 3. Re-parse repaired output and verify XML validity + every patched media path.
-    let reparsed = load_project(&plan.output_path).map_err(|e| {
-        ProjMedicError::RepairVerificationFailed {
+    let reparsed =
+        load_project(&plan.output_path).map_err(|e| ProjMedicError::RepairVerificationFailed {
             output_path: plan.output_path.clone(),
             details: format!("re-parse failed: {e}"),
-        }
-    })?;
+        })?;
 
     let reparsed_by_id: HashMap<&str, &crate::core::model::MediaItem> = reparsed
         .media_items
@@ -285,15 +286,15 @@ fn apply_byte_patches(raw_xml: &str, mut patches: Vec<BytePatch>) -> Result<Stri
         }
         if !raw_xml.is_char_boundary(patch.start) || !raw_xml.is_char_boundary(patch.end) {
             return Err(ProjMedicError::PatchConflict {
-                details: format!("span {}..{} is not on UTF-8 char boundaries", patch.start, patch.end),
+                details: format!(
+                    "span {}..{} is not on UTF-8 char boundaries",
+                    patch.start, patch.end
+                ),
             });
         }
         if patch.start < prev_end {
             return Err(ProjMedicError::PatchConflict {
-                details: format!(
-                    "overlapping patch spans around byte offset {}",
-                    patch.start
-                ),
+                details: format!("overlapping patch spans around byte offset {}", patch.start),
             });
         }
         prev_end = patch.end;

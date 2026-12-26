@@ -210,9 +210,10 @@ fn discover_cache_locations(
         raw.push(CandidateCacheDir {
             label: format!(
                 "Custom Cache ({})",
-                custom
-                    .file_name()
-                    .map_or_else(|| custom.display().to_string(), |n| n.to_string_lossy().into_owned())
+                custom.file_name().map_or_else(
+                    || custom.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
             ),
             path: custom.clone(),
             is_project_local: false,

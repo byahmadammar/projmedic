@@ -347,10 +347,16 @@ impl ProjMedicApp {
             .save_file()
         {
             let content_res = match format {
-                ExportFormat::Html => Ok(render_html(report, self.last_repair.as_ref(), self.language)),
-                ExportFormat::Markdown => {
-                    Ok(render_markdown(report, self.last_repair.as_ref(), self.language))
-                }
+                ExportFormat::Html => Ok(render_html(
+                    report,
+                    self.last_repair.as_ref(),
+                    self.language,
+                )),
+                ExportFormat::Markdown => Ok(render_markdown(
+                    report,
+                    self.last_repair.as_ref(),
+                    self.language,
+                )),
                 ExportFormat::Json => {
                     serde_json::to_string_pretty(report).map_err(|e| e.to_string())
                 }
@@ -467,18 +473,12 @@ impl ProjMedicApp {
     fn render_sidebar_contents(&mut self, ui: &mut Ui, palette: Palette, rtl_mode: bool) {
         let l = Labels::for_lang(self.language);
 
-        let missing_cnt = self
-            .report
-            .as_ref()
-            .map_or(0, |r| r.summary.offline_media);
+        let missing_cnt = self.report.as_ref().map_or(0, |r| r.summary.offline_media);
         let dup_cnt = self
             .report
             .as_ref()
             .map_or(0, |r| r.summary.duplicate_groups);
-        let unused_cnt = self
-            .report
-            .as_ref()
-            .map_or(0, |r| r.summary.unused_media);
+        let unused_cnt = self.report.as_ref().map_or(0, |r| r.summary.unused_media);
 
         let nav_items: [(ActiveTab, String); 6] = [
             (ActiveTab::Dashboard, l.nav_dashboard.to_owned()),
@@ -904,8 +904,7 @@ impl ProjMedicApp {
                     if rtl::button(ui, l.btn_browse_manual, rtl_mode).clicked()
                         && let Some(picked) = rfd::FileDialog::new().pick_file()
                     {
-                        self.manual_overrides
-                            .insert(item.object_id.clone(), picked);
+                        self.manual_overrides.insert(item.object_id.clone(), picked);
                         self.selected_relinks.insert(item.object_id.clone());
                     }
                 });
@@ -949,7 +948,11 @@ impl ProjMedicApp {
                             }
                             rtl::colored(ui, &badge, rtl_mode, 12.5, conf_color);
                         });
-                        rtl::path_label(ui, &sugg.candidate_path.display().to_string(), palette.path);
+                        rtl::path_label(
+                            ui,
+                            &sugg.candidate_path.display().to_string(),
+                            palette.path,
+                        );
                     }
                 }
             });
@@ -1173,15 +1176,13 @@ impl ProjMedicApp {
 
                 rtl::muted(ui, l.repair_output_path, rtl_mode);
                 ui.add(
-                    TextEdit::singleline(&mut self.custom_output_path)
-                        .desired_width(f32::INFINITY),
+                    TextEdit::singleline(&mut self.custom_output_path).desired_width(f32::INFINITY),
                 );
                 ui.add_space(6.0);
 
                 rtl::muted(ui, l.repair_backup_path, rtl_mode);
                 ui.add(
-                    TextEdit::singleline(&mut self.custom_backup_dir)
-                        .desired_width(f32::INFINITY),
+                    TextEdit::singleline(&mut self.custom_backup_dir).desired_width(f32::INFINITY),
                 );
                 ui.add_space(10.0);
 
