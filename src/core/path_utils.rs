@@ -379,6 +379,11 @@ mod tests {
             Path::new("/work/proj/edit"),
             Path::new("/work/proj/media/clip.mp4"),
         );
-        assert_eq!(rel.as_deref(), Some("../media/clip.mp4"));
+        let expected = PathBuf::from("..")
+            .join("media")
+            .join("clip.mp4")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(rel.as_deref(), Some(expected.as_str()));
     }
 }
