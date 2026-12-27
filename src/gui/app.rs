@@ -131,6 +131,7 @@ impl ProjMedicApp {
                 fingerprint_path: self.fingerprint_path.clone(),
                 max_suggestions: 5,
                 compute_online_hashes: true,
+                ..AnalyzeOptions::default()
             },
         });
     }

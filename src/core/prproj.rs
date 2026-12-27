@@ -46,26 +46,80 @@ enum TextFieldTarget {
     ScratchPath,
 }
 
+/// Upper safety ceiling on decompressed `.prproj` XML size (512 MiB) to guard against gzip bombs.
+const MAX_PRPROJ_XML_BYTES: usize = 512 * 1024 * 1024;
+
 /// Loads and parses an Adobe Premiere Pro `.prproj` file (either gzipped or plain UTF-8 XML).
 pub fn load_project(path: &Path) -> Result<PremiereProject> {
-    let raw_bytes = fs::read(path).map_err(|source| ProjMedicError::Io {
+    use std::io::{BufRead, BufReader};
+
+    let file = fs::File::open(path).map_err(|source| ProjMedicError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let compressed_size_bytes = raw_bytes.len() as u64;
+    let compressed_size_bytes = file
+        .metadata()
+        .map_err(|source| ProjMedicError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
 
-    let (was_gzipped, xml_bytes) = if raw_bytes.len() >= 2 && raw_bytes[..2] == GZIP_MAGIC {
-        let mut decoder = GzDecoder::new(&raw_bytes[..]);
+    let mut reader = BufReader::new(file);
+    let head = reader.fill_buf().map_err(|source| ProjMedicError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let is_gzipped = head.len() >= 2 && head[..2] == GZIP_MAGIC;
+
+    let limit = (MAX_PRPROJ_XML_BYTES as u64) + 1;
+    let xml_bytes = if is_gzipped {
         let mut out = Vec::new();
-        decoder
+        GzDecoder::new(reader)
+            .take(limit)
             .read_to_end(&mut out)
             .map_err(|source| ProjMedicError::GzipDecompress {
                 path: path.to_path_buf(),
                 source,
             })?;
-        (true, out)
+        if out.len() > MAX_PRPROJ_XML_BYTES {
+            return Err(ProjMedicError::GzipDecompress {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "decompressed .prproj XML exceeds safety limit of {} MiB",
+                        MAX_PRPROJ_XML_BYTES / (1024 * 1024)
+                    ),
+                ),
+            });
+        }
+        out
     } else {
-        (false, raw_bytes)
+        let initial_cap = usize::try_from(compressed_size_bytes)
+            .unwrap_or(0)
+            .min(MAX_PRPROJ_XML_BYTES);
+        let mut out = Vec::with_capacity(initial_cap);
+        reader
+            .take(limit)
+            .read_to_end(&mut out)
+            .map_err(|source| ProjMedicError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if out.len() > MAX_PRPROJ_XML_BYTES {
+            return Err(ProjMedicError::Io {
+                path: path.to_path_buf(),
+                source: std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "project XML exceeds safety limit of {} MiB",
+                        MAX_PRPROJ_XML_BYTES / (1024 * 1024)
+                    ),
+                ),
+            });
+        }
+        out
     };
 
     let raw_xml = String::from_utf8(xml_bytes).map_err(|source| ProjMedicError::InvalidUtf8 {
@@ -73,7 +127,7 @@ pub fn load_project(path: &Path) -> Result<PremiereProject> {
         source,
     })?;
 
-    parse_project_xml(path, raw_xml, was_gzipped, compressed_size_bytes)
+    parse_project_xml(path, raw_xml, is_gzipped, compressed_size_bytes)
 }
 
 /// Parses raw UTF-8 Premiere Pro XML into a structured [`PremiereProject`] with exact
@@ -87,7 +141,7 @@ pub fn parse_project_xml(
     let xml_size_bytes = raw_xml.len() as u64;
     let mut reader = Reader::from_str(&raw_xml);
     reader.config_mut().trim_text(false);
-    reader.config_mut().check_end_names = false;
+    reader.config_mut().check_end_names = true;
 
     let mut found_premiere_root = false;
     let mut premiere_data_version: Option<String> = None;
@@ -404,6 +458,14 @@ pub fn parse_project_xml(
             Event::Eof => break,
             _ => {}
         }
+    }
+
+    if depth != 0 {
+        return Err(ProjMedicError::XmlParse {
+            path: source_path.to_path_buf(),
+            position: reader.buffer_position(),
+            message: format!("unexpected end of file with {depth} unclosed XML element(s)"),
+        });
     }
 
     if !found_premiere_root {

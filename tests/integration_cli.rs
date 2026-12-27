@@ -242,3 +242,110 @@ fn cli_inspect_repair_cache_report_and_fingerprint_end_to_end() {
     let ver_out = projmedic_cmd().arg("--version").output().expect("version");
     assert!(ver_out.status.success());
 }
+
+#[test]
+fn cli_dry_run_writes_no_files_and_report_or_fingerprint_refuses_source_overwrite() {
+    let tmp = TempDir::new().expect("tempdir");
+    let search_dir = tmp.path().join("media");
+    fs::create_dir_all(&search_dir).expect("mkdir");
+    let clip = search_dir.join("Clip.mov");
+    fs::write(&clip, b"SYNTHETIC_MEDIA_BYTES").expect("write clip");
+
+    let specs = vec![TestMediaSpec {
+        id: "1".into(),
+        uid: "u-1".into(),
+        title: "Clip".into(),
+        actual_path: Some("/old/Clip.mov".into()),
+        file_path: Some("/old/Clip.mov".into()),
+        relative_path: Some("old/Clip.mov".into()),
+        expected_size: None,
+        expected_partial_hash: None,
+        is_synthetic: false,
+        importer_id: None,
+        used_in_seq: true,
+        bin_name: "Bin".into(),
+    }];
+    let prproj = tmp.path().join("project.prproj");
+    write_prproj(&prproj, &build_premiere_xml("Main", &specs, None), true);
+    let orig_bytes = fs::read(&prproj).expect("read original");
+
+    // 1. repair --dry-run must not create --report-html or --report-md files
+    let dry_html = tmp.path().join("dry_report.html");
+    let dry_md = tmp.path().join("dry_report.md");
+    let dry_out = projmedic_cmd()
+        .args([
+            "repair",
+            prproj.to_str().expect("str"),
+            "--search-dir",
+            search_dir.to_str().expect("str"),
+            "--dry-run",
+            "--report-html",
+            dry_html.to_str().expect("str"),
+            "--report-md",
+            dry_md.to_str().expect("str"),
+        ])
+        .output()
+        .expect("run dry-run");
+    assert!(dry_out.status.success());
+    assert!(!dry_html.exists(), "--dry-run must not write --report-html");
+    assert!(!dry_md.exists(), "--dry-run must not write --report-md");
+
+    // 2. report, fingerprint, and repair --report-html must refuse overwriting source .prproj
+    for args in [
+        vec![
+            "report",
+            prproj.to_str().expect("str"),
+            "--no-cache",
+            "--format",
+            "html",
+            "--output",
+            prproj.to_str().expect("str"),
+        ],
+        vec![
+            "fingerprint",
+            prproj.to_str().expect("str"),
+            "--output",
+            prproj.to_str().expect("str"),
+        ],
+        vec![
+            "repair",
+            prproj.to_str().expect("str"),
+            "--search-dir",
+            search_dir.to_str().expect("str"),
+            "--report-html",
+            prproj.to_str().expect("str"),
+        ],
+    ] {
+        let out = projmedic_cmd().args(&args).output().expect("run cmd");
+        assert!(
+            !out.status.success(),
+            "command {args:?} must refuse to overwrite source .prproj"
+        );
+        assert_eq!(fs::read(&prproj).expect("read source"), orig_bytes);
+    }
+
+    // 3. repair with relative output inside non-existent subdir updates <RelativePath>
+    let rel_repair = projmedic_cmd()
+        .current_dir(tmp.path())
+        .args([
+            "repair",
+            "project.prproj",
+            "--search-dir",
+            "media",
+            "--output",
+            "out_sub/fixed.prproj",
+        ])
+        .output()
+        .expect("run relative repair");
+    assert!(
+        rel_repair.status.success(),
+        "relative repair failed: {}",
+        String::from_utf8_lossy(&rel_repair.stderr)
+    );
+    let fixed = projmedic::core::prproj::load_project(&tmp.path().join("out_sub/fixed.prproj"))
+        .expect("load fixed");
+    assert_eq!(
+        fixed.media_items[0].relative_path.as_deref(),
+        Some("../media/Clip.mov")
+    );
+}

@@ -500,6 +500,7 @@ fn analyzes_media_cache_categories_and_project_local_folders() {
         &CacheScanOptions {
             include_default_os_paths: false,
             custom_dirs: vec![custom_cache],
+            ..CacheScanOptions::default()
         },
     );
 
@@ -757,4 +758,446 @@ fn handles_nested_sequences_cyclic_refs_and_escapes_html_xss() {
     let outcome = execute_repair(&project, &plan).expect("repair self-closing tag");
     assert!(outcome.verified_ok);
     assert_eq!(outcome.xml_tags_updated, 2);
+}
+
+#[test]
+fn repair_blocks_dotdot_overwrite_backup_collision_and_existing_backup_clobber() {
+    let tmp = TempDir::new().expect("tempdir");
+    let media_dir = tmp.path().join("media");
+    fs::create_dir_all(&media_dir).expect("mkdir");
+    let clip = media_dir.join("clip.mp4");
+    fs::write(&clip, b"CLIP_DATA_123456").expect("write clip");
+
+    let specs = vec![TestMediaSpec {
+        id: "1".into(),
+        uid: "u-1".into(),
+        title: "Clip".into(),
+        actual_path: Some("/missing/clip.mp4".into()),
+        file_path: Some("/missing/clip.mp4".into()),
+        relative_path: Some("old/clip.mp4".into()),
+        expected_size: None,
+        expected_partial_hash: None,
+        is_synthetic: false,
+        importer_id: None,
+        used_in_seq: true,
+        bin_name: "Bin".into(),
+    }];
+
+    let prproj = tmp.path().join("edit.prproj");
+    write_prproj(&prproj, &build_premiere_xml("Seq", &specs, None), false);
+    let orig_hash = compute_full_hash(&prproj).expect("hash");
+    let project = load_project(&prproj).expect("load");
+    let action = projmedic::core::model::RelinkAction {
+        object_id: "1".into(),
+        original_path: "/missing/clip.mp4".into(),
+        new_path: clip.clone(),
+        confidence: MatchConfidence::Exact,
+        reasons: Vec::new(),
+    };
+
+    // 1. Nonexistent parent + `..` resolving back to source must be rejected without creating parent.
+    let sneaky_out = tmp
+        .path()
+        .join("nonexistent_sub")
+        .join("..")
+        .join("edit.prproj");
+    let err = build_repair_plan(
+        &project,
+        vec![action.clone()],
+        Some(sneaky_out),
+        None,
+        false,
+    )
+    .expect_err("must reject traversal back to source");
+    assert!(matches!(err, ProjMedicError::UnsafeOutputPath { .. }));
+    assert!(!tmp.path().join("nonexistent_sub").exists());
+    assert_eq!(compute_full_hash(&prproj).expect("hash"), orig_hash);
+
+    // 2. Output path colliding with backup path must be rejected so backup is never overwritten.
+    let mut colliding_plan = build_repair_plan(
+        &project,
+        vec![action.clone()],
+        Some(tmp.path().join("out.prproj")),
+        None,
+        false,
+    )
+    .expect("plan");
+    colliding_plan.output_path = colliding_plan.backup_path.clone();
+    let err = execute_repair(&project, &colliding_plan)
+        .expect_err("must reject output_path == backup_path");
+    assert!(matches!(err, ProjMedicError::UnsafeOutputPath { .. }));
+    assert!(!colliding_plan.backup_path.exists());
+
+    // 3. Pre-existing file at backup_path must not be clobbered (persist_noclobber).
+    let plan = build_repair_plan(
+        &project,
+        vec![action],
+        Some(tmp.path().join("repaired.prproj")),
+        None,
+        false,
+    )
+    .expect("plan");
+    fs::write(&plan.backup_path, b"EXISTING_BACKUP_SENTINEL").expect("seed backup");
+    let err = execute_repair(&project, &plan).expect_err("must not overwrite existing backup");
+    assert!(matches!(err, ProjMedicError::Io { .. }));
+    assert_eq!(
+        fs::read(&plan.backup_path).expect("read backup"),
+        b"EXISTING_BACKUP_SENTINEL"
+    );
+    assert!(!plan.output_path.exists());
+}
+
+#[test]
+fn repair_rejects_duplicate_empty_span_patches_and_supports_relative_path_only_items() {
+    let tmp = TempDir::new().expect("tempdir");
+    let media_dir = tmp.path().join("media");
+    fs::create_dir_all(&media_dir).expect("mkdir");
+    let clip = media_dir.join("scene.mov");
+    fs::write(&clip, b"SCENE_BYTES").expect("write clip");
+
+    // Case A: empty <FilePath></FilePath> with duplicate RelinkAction must fail cleanly
+    // without modifying any pre-existing output file.
+    let empty_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Media ObjectID="1" ObjectUID="u-1"><Title>Empty</Title><FilePath></FilePath></Media>
+</PremiereData>"#;
+    let empty_prproj = tmp.path().join("empty_span.prproj");
+    write_prproj(&empty_prproj, empty_xml, false);
+    let empty_proj = load_project(&empty_prproj).expect("load");
+    let pre_existing_out = tmp.path().join("prior_valid.prproj");
+    fs::write(&pre_existing_out, b"PRIOR_VALID_OUTPUT").expect("seed prior");
+
+    let dup_action = projmedic::core::model::RelinkAction {
+        object_id: "1".into(),
+        original_path: String::new(),
+        new_path: clip.clone(),
+        confidence: MatchConfidence::Exact,
+        reasons: Vec::new(),
+    };
+    let plan = build_repair_plan(
+        &empty_proj,
+        vec![dup_action.clone(), dup_action],
+        Some(pre_existing_out.clone()),
+        None,
+        false,
+    )
+    .expect("plan");
+    let err = execute_repair(&empty_proj, &plan).expect_err("duplicate empty span must conflict");
+    assert!(matches!(err, ProjMedicError::PatchConflict { .. }));
+    assert_eq!(
+        fs::read(&pre_existing_out).expect("prior preserved"),
+        b"PRIOR_VALID_OUTPUT"
+    );
+
+    // Case B: <RelativePath>-only <Media> item + non-existent output subdirectory must patch
+    // and verify <RelativePath> accurately.
+    let rel_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Media ObjectID="7" ObjectUID="u-7"><Title>RelOnly</Title><RelativePath>old/missing.mov</RelativePath></Media>
+</PremiereData>"#;
+    let rel_prproj = tmp.path().join("rel_only.prproj");
+    write_prproj(&rel_prproj, rel_xml, false);
+    let rel_proj = load_project(&rel_prproj).expect("load");
+    let nested_out = tmp.path().join("brand_new_dir").join("rel_fixed.prproj");
+    let rel_plan = build_repair_plan(
+        &rel_proj,
+        vec![projmedic::core::model::RelinkAction {
+            object_id: "7".into(),
+            original_path: "old/missing.mov".into(),
+            new_path: clip,
+            confidence: MatchConfidence::Exact,
+            reasons: Vec::new(),
+        }],
+        Some(nested_out.clone()),
+        None,
+        false,
+    )
+    .expect("plan");
+    let outcome = execute_repair(&rel_proj, &rel_plan).expect("repair RelativePath-only item");
+    assert!(outcome.verified_ok);
+    let reparsed = load_project(&nested_out).expect("reload");
+    assert_eq!(
+        reparsed.media_items[0].relative_path.as_deref(),
+        Some("../media/scene.mov")
+    );
+}
+
+#[test]
+fn xml_parser_rejects_truncated_and_mismatched_closing_tags() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    let truncated = tmp.path().join("truncated.prproj");
+    fs::write(
+        &truncated,
+        r#"<?xml version="1.0"?><PremiereData Version="3"><Media ObjectID="1"><ActualMediaFilePath>/a.mp4</ActualMediaFilePath></Media><Media ObjectID="2"><ActualMediaFilePath>/b.mp4"#,
+    )
+    .expect("write truncated");
+    let err = load_project(&truncated).expect_err("must reject unclosed XML at EOF");
+    assert!(matches!(err, ProjMedicError::XmlParse { .. }));
+
+    let mismatched = tmp.path().join("mismatched.prproj");
+    fs::write(
+        &mismatched,
+        r#"<?xml version="1.0"?><PremiereData Version="3"><Media ObjectID="1"><FilePath>/a.mp4</WrongTag></Media></PremiereData>"#,
+    )
+    .expect("write mismatched");
+    let err = load_project(&mismatched).expect_err("must reject mismatched end tag");
+    assert!(matches!(err, ProjMedicError::XmlParse { .. }));
+}
+
+#[test]
+fn privacy_confines_untrusted_scratch_paths_filters_unrelated_cache_and_redacts_reports() {
+    use projmedic::core::path_utils::{
+        redact_analysis_report, redact_fingerprint, redact_path_str,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let project_dir = tmp.path().join("StudioProject");
+    let outside_sensitive_dir = tmp.path().join("OtherClientDocs");
+    let global_cache_dir = tmp.path().join("FakeAdobeCommon");
+
+    fs::create_dir_all(&project_dir).expect("project dir");
+    fs::create_dir_all(&outside_sensitive_dir).expect("outside dir");
+    fs::create_dir_all(&global_cache_dir).expect("global cache");
+
+    write_deterministic_file(
+        &outside_sensitive_dir.join("ClientSecret_Contract.pdf"),
+        50_000,
+        1,
+    );
+    write_deterministic_file(
+        &global_cache_dir.join("UnrelatedClient_Interview.cfa"),
+        90_000,
+        2,
+    );
+    write_deterministic_file(&global_cache_dir.join("MyClip_01.cfa"), 40_000, 3);
+
+    let specs = vec![TestMediaSpec {
+        id: "1".into(),
+        uid: "u-1".into(),
+        title: "MyClip_01".into(),
+        actual_path: Some(r"C:\Users\synthetic.editor\Footage\MyClip_01.mp4".into()),
+        file_path: Some(r"\\studio-nas-01\clients\MyClip_01.mp4".into()),
+        relative_path: None,
+        expected_size: None,
+        expected_partial_hash: None,
+        is_synthetic: false,
+        importer_id: None,
+        used_in_seq: true,
+        bin_name: "Footage".into(),
+    }];
+
+    // Untrusted `.prproj` points its XML scratch path to `outside_sensitive_dir` (outside `project_dir`).
+    let prproj = project_dir.join("untrusted.prproj");
+    write_prproj(
+        &prproj,
+        &build_premiere_xml(
+            "Main",
+            &specs,
+            Some(&outside_sensitive_dir.display().to_string()),
+        ),
+        false,
+    );
+
+    let project = load_project(&prproj).expect("load untrusted project");
+
+    // 1. Default cache scan MUST NOT traverse outside_sensitive_dir AND MUST omit unrelated global cache filenames from largest_files.
+    let cache = analyze_media_cache(
+        Some(&project),
+        &CacheScanOptions {
+            include_default_os_paths: false,
+            custom_dirs: vec![global_cache_dir.clone()],
+            ..CacheScanOptions::default()
+        },
+    );
+    assert!(
+        !cache
+            .scanned_locations
+            .iter()
+            .any(|loc| loc.path == outside_sensitive_dir),
+        "external XML scratch path must not be scanned without opt-in"
+    );
+    assert!(
+        !cache
+            .largest_files
+            .iter()
+            .any(|f| f.path.to_string_lossy().contains("ClientSecret_Contract")),
+        "external directory files must not appear in report"
+    );
+    assert!(
+        !cache.largest_files.iter().any(|f| f
+            .path
+            .to_string_lossy()
+            .contains("UnrelatedClient_Interview")),
+        "unrelated project cache filenames must not leak into largest_files by default"
+    );
+    assert!(
+        cache
+            .largest_files
+            .iter()
+            .any(|f| f.path.to_string_lossy().contains("MyClip_01.cfa")),
+        "matching project cache files should still be listed"
+    );
+
+    // 2. Explicit opt-in allows scanning external XML scratch paths.
+    let opted_in_cache = analyze_media_cache(
+        Some(&project),
+        &CacheScanOptions {
+            include_default_os_paths: false,
+            custom_dirs: vec![],
+            include_external_scratch_paths: true,
+            include_unrelated_cache_files: false,
+        },
+    );
+    assert!(
+        opted_in_cache
+            .scanned_locations
+            .iter()
+            .any(|loc| loc.path == outside_sensitive_dir)
+    );
+
+    // 3. Report & fingerprint path redaction scrubs Windows/Unix usernames and UNC hostnames.
+    assert_eq!(
+        redact_path_str(r"C:\Users\synthetic.editor\Projects\edit.prproj"),
+        r"C:\Users\<redacted>\Projects\edit.prproj"
+    );
+    assert_eq!(
+        redact_path_str(r"\\studio-nas-01\clients\MyClip_01.mp4"),
+        r"\\<redacted>\clients\MyClip_01.mp4"
+    );
+    assert_eq!(
+        redact_path_str("/home/synthetic.editor/video/a.mp4"),
+        "/home/<redacted>/video/a.mp4"
+    );
+
+    let report = analyze_project(
+        &project,
+        &AnalyzeOptions {
+            include_cache: true,
+            include_default_cache_paths: false,
+            cache_dirs: vec![global_cache_dir],
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("analyze");
+    let redacted = redact_analysis_report(&report);
+    let json = serde_json::to_string(&redacted).expect("json");
+    assert!(!json.contains("synthetic.editor"));
+    assert!(!json.contains("studio-nas-01"));
+
+    let fp = redact_fingerprint(&build_project_fingerprint(&project));
+    let fp_json = serde_json::to_string(&fp).expect("fp json");
+    assert!(!fp_json.contains("synthetic.editor"));
+}
+
+#[test]
+fn cache_bounded_top20_scanner_dedup_and_atomic_fingerprint_regression() {
+    use projmedic::core::hash::load_fingerprint;
+    use projmedic::core::model::ProjectFingerprint;
+    use projmedic::core::scanner::MediaIndex;
+
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. Overlapping scan roots deduplicate accurately without per-file canonicalize.
+    let root = tmp.path().join("footage");
+    let sub = root.join("reel_a");
+    fs::create_dir_all(&sub).expect("mkdir");
+    fs::write(sub.join("clip1.mp4"), b"123456").expect("clip1");
+    fs::write(sub.join("clip2.mp4"), b"12345678").expect("clip2");
+    let idx = MediaIndex::scan_directories(&[root, sub]);
+    assert_eq!(idx.len(), 2);
+
+    // 2. Bounded top-20 cache scan retains exact largest 20 files and accurate totals.
+    let cdir = tmp.path().join("adobe_cache");
+    fs::create_dir_all(&cdir).expect("cdir");
+    let mut expected_bytes = 0u64;
+    for i in 1..=50u64 {
+        let size = i * 100;
+        expected_bytes += size;
+        fs::write(
+            cdir.join(format!("item_{i:02}.cfa")),
+            vec![0u8; size as usize],
+        )
+        .expect("cfa");
+    }
+    let rep = analyze_media_cache(
+        None,
+        &CacheScanOptions {
+            include_default_os_paths: false,
+            custom_dirs: vec![cdir],
+            ..CacheScanOptions::default()
+        },
+    );
+    assert_eq!(rep.total_files, 50);
+    assert_eq!(rep.total_bytes, expected_bytes);
+    assert_eq!(rep.largest_files.len(), 20);
+    assert_eq!(rep.largest_files[0].size_bytes, 5000);
+    assert_eq!(rep.largest_files[19].size_bytes, 3100);
+
+    // 3. Atomic save_fingerprint replaces existing file cleanly and leaves zero temp files.
+    let fp_dir = tmp.path().join("fp_out");
+    fs::create_dir_all(&fp_dir).expect("fp_dir");
+    let fp_path = fp_dir.join("project.fp.json");
+    fs::write(&fp_path, b"corrupt previous").expect("seed");
+    let fp = ProjectFingerprint {
+        schema_version: 1,
+        created_at: chrono::Utc::now(),
+        project_name: "demo.prproj".to_string(),
+        entries: Vec::new(),
+    };
+    save_fingerprint(&fp_path, &fp).expect("save_fingerprint");
+    let loaded = load_fingerprint(&fp_path).expect("load_fingerprint");
+    assert_eq!(loaded.project_name, "demo.prproj");
+    let remaining: Vec<String> = fs::read_dir(&fp_dir)
+        .expect("read_dir")
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(remaining, vec!["project.fp.json"]);
+}
+
+#[test]
+#[ignore = "micro-benchmark; run with `cargo test --no-default-features --release --test integration_core perf_benchmark_scanner_and_cache_analysis -- --ignored --nocapture`"]
+fn perf_benchmark_scanner_and_cache_analysis() {
+    use projmedic::core::scanner::MediaIndex;
+    use std::time::Instant;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let media_root = tmp.path().join("media");
+    let cache_root = tmp.path().join("cache");
+
+    // Create 3,000 synthetic media files across 30 subdirectories.
+    for d in 0..30usize {
+        let mdir = media_root.join(format!("day_{d:02}"));
+        let cdir = cache_root.join(format!("bucket_{d:02}"));
+        fs::create_dir_all(&mdir).expect("mdir");
+        fs::create_dir_all(&cdir).expect("cdir");
+        for f in 0..100usize {
+            let idx = d * 100 + f;
+            fs::write(mdir.join(format!("A001_C{idx:04}.mp4")), b"clipdata").expect("mfile");
+            fs::write(
+                cdir.join(format!("clip_{idx:04}.pek")),
+                vec![0u8; (idx % 512) + 16],
+            )
+            .expect("cfile");
+        }
+    }
+
+    let t0 = Instant::now();
+    let index = MediaIndex::scan_directories(&[media_root.clone(), media_root.join("day_00")]);
+    let scan_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(index.len(), 3_000);
+
+    let t1 = Instant::now();
+    let cache_rep = analyze_media_cache(
+        None,
+        &CacheScanOptions {
+            include_default_os_paths: false,
+            custom_dirs: vec![cache_root],
+            ..CacheScanOptions::default()
+        },
+    );
+    let cache_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(cache_rep.total_files, 3_000);
+    assert_eq!(cache_rep.largest_files.len(), 20);
+    println!("BENCH projmedic scan_3k_files={scan_ms:.2}ms cache_3k_files={cache_ms:.2}ms");
 }

@@ -20,6 +20,13 @@ pub struct CacheScanOptions {
     pub include_default_os_paths: bool,
     /// Additional user-supplied cache directories to inspect.
     pub custom_dirs: Vec<PathBuf>,
+    /// Allow scanning scratch paths embedded in `.prproj` XML that resolve outside the
+    /// project directory. Disabled by default so untrusted `.prproj` files cannot trigger
+    /// unprompted recursive filesystem enumeration.
+    pub include_external_scratch_paths: bool,
+    /// Include filenames from unrelated projects in `largest_files` when scanning global
+    /// OS Adobe cache folders alongside a project. Disabled by default for data minimization.
+    pub include_unrelated_cache_files: bool,
 }
 
 impl Default for CacheScanOptions {
@@ -27,6 +34,8 @@ impl Default for CacheScanOptions {
         Self {
             include_default_os_paths: true,
             custom_dirs: Vec::new(),
+            include_external_scratch_paths: false,
+            include_unrelated_cache_files: false,
         }
     }
 }
@@ -39,6 +48,15 @@ struct CandidateCacheDir {
     hint_category: Option<CacheCategory>,
 }
 
+#[derive(Debug)]
+struct LocationScanResult {
+    summary: CacheLocationSummary,
+    category_totals: BTreeMap<CacheCategory, (usize, u64)>,
+    project_matched_files: usize,
+    project_matched_bytes: u64,
+    largest_files: Vec<CacheFileEntry>,
+}
+
 /// Discovers and analyzes Adobe Premiere Pro media cache, peak files, render previews,
 /// and auto-save directories without deleting or modifying any file.
 pub fn analyze_media_cache(
@@ -48,34 +66,42 @@ pub fn analyze_media_cache(
     let candidates = discover_cache_locations(project, options);
     let media_stems = extract_project_media_stems(project);
 
-    let per_location: Vec<(CacheLocationSummary, Vec<CacheFileEntry>)> = candidates
+    let keep_unrelated_in_largest = project.is_none() || options.include_unrelated_cache_files;
+    let per_location: Vec<LocationScanResult> = candidates
         .into_par_iter()
-        .map(|cand| scan_single_location(&cand, &media_stems))
+        .map(|cand| scan_single_location(&cand, &media_stems, keep_unrelated_in_largest))
         .collect();
 
     let mut scanned_locations: Vec<CacheLocationSummary> = Vec::with_capacity(per_location.len());
     let mut category_totals: BTreeMap<CacheCategory, (usize, u64)> = BTreeMap::new();
-    let mut all_files: Vec<CacheFileEntry> = Vec::new();
+    let mut largest_files: Vec<CacheFileEntry> =
+        Vec::with_capacity(per_location.len().saturating_mul(MAX_LARGEST_CACHE_FILES));
     let mut total_files = 0usize;
     let mut total_bytes = 0u64;
     let mut project_matched_files = 0usize;
     let mut project_matched_bytes = 0u64;
 
-    for (loc_summary, entries) in per_location {
-        total_files += loc_summary.file_count;
-        total_bytes += loc_summary.total_bytes;
-        scanned_locations.push(loc_summary);
+    for loc in per_location {
+        let is_project_local = loc.summary.is_project_local;
+        total_files += loc.summary.file_count;
+        total_bytes += loc.summary.total_bytes;
+        project_matched_files += loc.project_matched_files;
+        project_matched_bytes += loc.project_matched_bytes;
+        scanned_locations.push(loc.summary);
 
-        for entry in entries {
-            let cat_entry = category_totals.entry(entry.category).or_insert((0, 0));
-            cat_entry.0 += 1;
-            cat_entry.1 += entry.size_bytes;
-
-            if entry.matches_project_media {
-                project_matched_files += 1;
-                project_matched_bytes += entry.size_bytes;
+        for (cat, (cnt, bytes)) in loc.category_totals {
+            let cat_entry = category_totals.entry(cat).or_insert((0, 0));
+            cat_entry.0 += cnt;
+            cat_entry.1 += bytes;
+        }
+        for entry in loc.largest_files {
+            let keep_in_largest = project.is_none()
+                || options.include_unrelated_cache_files
+                || is_project_local
+                || entry.matches_project_media;
+            if keep_in_largest {
+                largest_files.push(entry);
             }
-            all_files.push(entry);
         }
     }
 
@@ -100,17 +126,17 @@ pub fn analyze_media_cache(
             .then_with(|| a.category.cmp(&b.category))
     });
 
-    all_files.sort_by(|a, b| {
+    largest_files.sort_by(|a, b| {
         b.size_bytes
             .cmp(&a.size_bytes)
             .then_with(|| a.path.cmp(&b.path))
     });
-    all_files.truncate(MAX_LARGEST_CACHE_FILES);
+    largest_files.truncate(MAX_LARGEST_CACHE_FILES);
 
     CacheReport {
         scanned_locations,
         categories,
-        largest_files: all_files,
+        largest_files,
         total_files,
         total_bytes,
         project_matched_files,
@@ -160,6 +186,11 @@ fn discover_cache_locations(
     }
 
     if let Some(proj) = project {
+        let canon_project_dir = proj
+            .source_path
+            .parent()
+            .and_then(|p| std::fs::canonicalize(p).ok());
+
         if let Some(project_dir) = proj.source_path.parent() {
             let local_folders = [
                 (
@@ -195,10 +226,23 @@ fn discover_cache_locations(
 
         for scratch in &proj.scratch_paths {
             let trimmed = scratch.trim();
-            if !trimmed.is_empty() {
+            if trimmed.is_empty() {
+                continue;
+            }
+            let scratch_path = PathBuf::from(trimmed);
+            let allowed = if options.include_external_scratch_paths {
+                true
+            } else if let (Some(base), Ok(canon_scratch)) =
+                (&canon_project_dir, std::fs::canonicalize(&scratch_path))
+            {
+                canon_scratch.starts_with(base)
+            } else {
+                false
+            };
+            if allowed {
                 raw.push(CandidateCacheDir {
                     label: "Project Scratch Path".to_owned(),
-                    path: PathBuf::from(trimmed),
+                    path: scratch_path,
                     is_project_local: true,
                     hint_category: None,
                 });
@@ -277,10 +321,11 @@ fn extract_project_media_stems(project: Option<&PremiereProject>) -> Vec<String>
 fn scan_single_location(
     cand: &CandidateCacheDir,
     media_stems: &[String],
-) -> (CacheLocationSummary, Vec<CacheFileEntry>) {
+    keep_unrelated_in_largest: bool,
+) -> LocationScanResult {
     if !cand.path.exists() || !cand.path.is_dir() {
-        return (
-            CacheLocationSummary {
+        return LocationScanResult {
+            summary: CacheLocationSummary {
                 label: cand.label.clone(),
                 path: cand.path.clone(),
                 exists: false,
@@ -288,13 +333,19 @@ fn scan_single_location(
                 total_bytes: 0,
                 is_project_local: cand.is_project_local,
             },
-            Vec::new(),
-        );
+            category_totals: BTreeMap::new(),
+            project_matched_files: 0,
+            project_matched_bytes: 0,
+            largest_files: Vec::new(),
+        };
     }
 
     let mut file_count = 0usize;
     let mut total_bytes = 0u64;
-    let mut entries = Vec::new();
+    let mut category_totals: BTreeMap<CacheCategory, (usize, u64)> = BTreeMap::new();
+    let mut project_matched_files = 0usize;
+    let mut project_matched_bytes = 0u64;
+    let mut top_files: Vec<CacheFileEntry> = Vec::with_capacity(MAX_LARGEST_CACHE_FILES + 1);
 
     for entry in WalkDir::new(&cand.path)
         .follow_links(false)
@@ -304,34 +355,63 @@ fn scan_single_location(
         if !entry.file_type().is_file() {
             continue;
         }
-        let path = entry.into_path();
-        let Ok(meta) = std::fs::metadata(&path) else {
+        let Ok(meta) = entry.metadata() else {
             continue;
         };
         let size_bytes = meta.len();
-        let category = classify_cache_file(&path, cand.hint_category);
-        let file_name_lower = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        let path = entry.path();
+        let category = classify_cache_file(path, cand.hint_category);
 
-        let matches_project_media = !media_stems.is_empty()
-            && media_stems
+        let matches_project_media = !media_stems.is_empty() && {
+            let file_name_lower = entry.file_name().to_string_lossy().to_lowercase();
+            media_stems
                 .iter()
-                .any(|stem| file_name_lower.contains(stem.as_str()));
+                .any(|stem| file_name_lower.contains(stem.as_str()))
+        };
 
         file_count += 1;
         total_bytes += size_bytes;
-        entries.push(CacheFileEntry {
-            path,
-            size_bytes,
-            category,
-            matches_project_media,
-        });
+        let cat_entry = category_totals.entry(category).or_insert((0, 0));
+        cat_entry.0 += 1;
+        cat_entry.1 += size_bytes;
+
+        if matches_project_media {
+            project_matched_files += 1;
+            project_matched_bytes += size_bytes;
+        }
+
+        // Maintain only the top `MAX_LARGEST_CACHE_FILES` entries in sorted descending order
+        // so memory stays O(1) even across hundreds of thousands of cache files.
+        // Privacy filter is applied here so unrelated global-cache filenames cannot crowd
+        // matching project files out of the bounded top-20 heap.
+        let keep_in_largest =
+            keep_unrelated_in_largest || cand.is_project_local || matches_project_media;
+        let qualifies = keep_in_largest
+            && (top_files.len() < MAX_LARGEST_CACHE_FILES
+                || top_files.last().is_some_and(|min_entry| {
+                    size_bytes > min_entry.size_bytes
+                        || (size_bytes == min_entry.size_bytes && path < min_entry.path.as_path())
+                }));
+        if qualifies {
+            let item = CacheFileEntry {
+                path: entry.into_path(),
+                size_bytes,
+                category,
+                matches_project_media,
+            };
+            let pos = top_files.partition_point(|existing| {
+                existing.size_bytes > item.size_bytes
+                    || (existing.size_bytes == item.size_bytes && existing.path < item.path)
+            });
+            top_files.insert(pos, item);
+            if top_files.len() > MAX_LARGEST_CACHE_FILES {
+                top_files.pop();
+            }
+        }
     }
 
-    (
-        CacheLocationSummary {
+    LocationScanResult {
+        summary: CacheLocationSummary {
             label: cand.label.clone(),
             path: cand.path.clone(),
             exists: true,
@@ -339,45 +419,71 @@ fn scan_single_location(
             total_bytes,
             is_project_local: cand.is_project_local,
         },
-        entries,
-    )
+        category_totals,
+        project_matched_files,
+        project_matched_bytes,
+        largest_files: top_files,
+    }
 }
 
 /// Classifies a Premiere cache file into its functional [`CacheCategory`].
 pub fn classify_cache_file(path: &Path, hint: Option<CacheCategory>) -> CacheCategory {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    let path_lower = path.to_string_lossy().to_lowercase();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("cfa") {
+            return CacheCategory::ConformedAudio;
+        }
+        if ext.eq_ignore_ascii_case("pek") {
+            return CacheCategory::AudioPeaks;
+        }
+        if ext.eq_ignore_ascii_case("ims")
+            || ext.eq_ignore_ascii_case("mcdb")
+            || ext.eq_ignore_ascii_case("db")
+            || ext.eq_ignore_ascii_case("sqlite")
+        {
+            return CacheCategory::CacheDatabase;
+        }
+        if ext.eq_ignore_ascii_case("prproj") {
+            return CacheCategory::AutoSave;
+        }
+        let path_lower = path.to_string_lossy().to_lowercase();
+        if ext.eq_ignore_ascii_case("mpeg")
+            || ext.eq_ignore_ascii_case("mpg")
+            || ext.eq_ignore_ascii_case("mov")
+            || ext.eq_ignore_ascii_case("mxf")
+            || ext.eq_ignore_ascii_case("avi")
+            || ext.eq_ignore_ascii_case("mp4")
+            || ext.eq_ignore_ascii_case("prv")
+        {
+            return if path_lower.contains("audio preview") {
+                CacheCategory::AudioPreviews
+            } else {
+                CacheCategory::VideoPreviews
+            };
+        }
+        if (ext.eq_ignore_ascii_case("wav")
+            || ext.eq_ignore_ascii_case("aif")
+            || ext.eq_ignore_ascii_case("aiff"))
+            && path_lower.contains("audio preview")
+        {
+            return CacheCategory::AudioPreviews;
+        }
+        return classify_by_path_hint(&path_lower, hint);
+    }
 
-    match ext.as_deref() {
-        Some("cfa") => CacheCategory::ConformedAudio,
-        Some("pek") => CacheCategory::AudioPeaks,
-        Some("ims" | "mcdb" | "db" | "sqlite") => CacheCategory::CacheDatabase,
-        Some("prproj") => CacheCategory::AutoSave,
-        Some("mpeg" | "mpg" | "mov" | "mxf" | "avi" | "mp4" | "prv") => {
-            if path_lower.contains("audio preview") {
-                CacheCategory::AudioPreviews
-            } else {
-                CacheCategory::VideoPreviews
-            }
-        }
-        Some("wav" | "aif" | "aiff") if path_lower.contains("audio preview") => {
-            CacheCategory::AudioPreviews
-        }
-        _ => {
-            if path_lower.contains("video preview") {
-                CacheCategory::VideoPreviews
-            } else if path_lower.contains("audio preview") {
-                CacheCategory::AudioPreviews
-            } else if path_lower.contains("auto-save") {
-                CacheCategory::AutoSave
-            } else if path_lower.contains("peak files") {
-                CacheCategory::AudioPeaks
-            } else {
-                hint.unwrap_or(CacheCategory::Other)
-            }
-        }
+    let path_lower = path.to_string_lossy().to_lowercase();
+    classify_by_path_hint(&path_lower, hint)
+}
+
+fn classify_by_path_hint(path_lower: &str, hint: Option<CacheCategory>) -> CacheCategory {
+    if path_lower.contains("video preview") {
+        CacheCategory::VideoPreviews
+    } else if path_lower.contains("audio preview") {
+        CacheCategory::AudioPreviews
+    } else if path_lower.contains("auto-save") {
+        CacheCategory::AutoSave
+    } else if path_lower.contains("peak files") {
+        CacheCategory::AudioPeaks
+    } else {
+        hint.unwrap_or(CacheCategory::Other)
     }
 }

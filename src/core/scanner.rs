@@ -32,18 +32,26 @@ impl MediaIndex {
             if !dir.exists() {
                 continue;
             }
+            let canon_root = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.clone());
             for entry in WalkDir::new(dir).follow_links(false).into_iter().flatten() {
                 if !entry.file_type().is_file() {
                     continue;
                 }
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                let size_bytes = meta.len();
                 let path = entry.into_path();
-                let canonical = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-                if !seen_paths.insert(canonical) {
+                // Since `follow_links(false)` never traverses directory symlinks beneath `dir`,
+                // canonicalizing `dir` once and joining the relative path deduplicates overlapping
+                // roots without issuing a `canonicalize` syscall per file.
+                let dedup_key = path
+                    .strip_prefix(dir)
+                    .map_or_else(|_| path.clone(), |rel| canon_root.join(rel));
+                if !seen_paths.insert(dedup_key) {
                     continue;
                 }
-                if let Ok(meta) = std::fs::metadata(&path) {
-                    raw_entries.push((path, meta.len()));
-                }
+                raw_entries.push((path, size_bytes));
             }
         }
 
