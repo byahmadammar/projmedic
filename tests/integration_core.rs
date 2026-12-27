@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+use std::path::PathBuf;
 
 use common::{TestMediaSpec, build_premiere_xml, write_deterministic_file, write_prproj};
 use projmedic::core::analyzer::{AnalyzeOptions, analyze_project, build_project_fingerprint};
@@ -916,9 +917,14 @@ fn repair_rejects_duplicate_empty_span_patches_and_supports_relative_path_only_i
     let outcome = execute_repair(&rel_proj, &rel_plan).expect("repair RelativePath-only item");
     assert!(outcome.verified_ok);
     let reparsed = load_project(&nested_out).expect("reload");
+    let expected_rel = PathBuf::from("..")
+        .join("media")
+        .join("scene.mov")
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         reparsed.media_items[0].relative_path.as_deref(),
-        Some("../media/scene.mov")
+        Some(expected_rel.as_str())
     );
 }
 

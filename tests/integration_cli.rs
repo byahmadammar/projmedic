@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+use std::path::PathBuf;
 use std::process::Command;
 
 use common::{TestMediaSpec, build_premiere_xml, write_deterministic_file, write_prproj};
@@ -344,8 +345,13 @@ fn cli_dry_run_writes_no_files_and_report_or_fingerprint_refuses_source_overwrit
     );
     let fixed = projmedic::core::prproj::load_project(&tmp.path().join("out_sub/fixed.prproj"))
         .expect("load fixed");
+    let expected_rel = PathBuf::from("..")
+        .join("media")
+        .join("Clip.mov")
+        .to_string_lossy()
+        .into_owned();
     assert_eq!(
         fixed.media_items[0].relative_path.as_deref(),
-        Some("../media/Clip.mov")
+        Some(expected_rel.as_str())
     );
 }
