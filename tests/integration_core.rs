@@ -208,7 +208,7 @@ fn smart_relink_handles_filename_path_suffix_partial_hash_proxy_and_arabic_names
 
     assert_eq!(report.missing_media.len(), 4);
 
-    // 1. Arabic unique filename match
+    // 1. Arabic unique filename match (no size/hash proof -> capped strictly at Medium)
     let m101 = report
         .missing_media
         .iter()
@@ -216,9 +216,10 @@ fn smart_relink_handles_filename_path_suffix_partial_hash_proxy_and_arabic_names
         .expect("101");
     let best101 = m101.best_suggestion().expect("suggestion 101");
     assert_eq!(best101.candidate_path, arabic_recovered);
-    assert!(best101.confidence >= MatchConfidence::High);
+    assert_eq!(best101.confidence, MatchConfidence::Medium);
+    assert!(best101.score <= 69);
 
-    // 2. Ambiguous C0001.MP4 disambiguated to CamA
+    // 2. Ambiguous C0001.MP4 disambiguated to CamA (and still capped <= Medium without size/hash)
     let m102 = report
         .missing_media
         .iter()
@@ -227,6 +228,7 @@ fn smart_relink_handles_filename_path_suffix_partial_hash_proxy_and_arabic_names
     assert_eq!(m102.suggestions.len(), 2);
     assert_eq!(m102.suggestions[0].candidate_path, cam_a);
     assert!(m102.suggestions[0].score > m102.suggestions[1].score);
+    assert!(m102.suggestions[0].confidence <= MatchConfidence::Medium);
     assert!(m102.suggestions[0].reasons.iter().any(|r| matches!(
         r,
         MatchReason::PathSuffixMatch { matched_segments } if *matched_segments >= 2
@@ -547,7 +549,7 @@ fn safe_non_destructive_repair_preserves_original_creates_verified_backup_and_fi
         actual_path: Some(r"Z:\DeadDrive\R&D_مشهد_01.mp4".into()),
         file_path: Some(r"Z:\DeadDrive\R&D_مشهد_01.mp4".into()),
         relative_path: Some(String::new()),
-        expected_size: None,
+        expected_size: Some(45_000),
         expected_partial_hash: None,
         is_synthetic: false,
         importer_id: None,
@@ -630,17 +632,15 @@ fn safe_non_destructive_repair_preserves_original_creates_verified_backup_and_fi
             .raw_xml
             .contains("KEEP_EXACT_BYTES_12345 & <raw>")
     );
+    let expected_formatted = projmedic::core::path_utils::format_repaired_path(
+        r"Z:\DeadDrive\R&D_مشهد_01.mp4",
+        &recovered.canonicalize().expect("canon"),
+    );
     assert_eq!(
         repaired_proj.media_items[0]
             .actual_media_file_path
             .as_deref(),
-        Some(
-            recovered
-                .canonicalize()
-                .expect("canon")
-                .to_string_lossy()
-                .as_ref()
-        )
+        Some(expected_formatted.as_str())
     );
 
     let reanalyzed = analyze_project(
@@ -1206,4 +1206,133 @@ fn perf_benchmark_scanner_and_cache_analysis() {
     assert_eq!(cache_rep.total_files, 3_000);
     assert_eq!(cache_rep.largest_files.len(), 20);
     println!("BENCH projmedic scan_3k_files={scan_ms:.2}ms cache_3k_files={cache_ms:.2}ms");
+}
+
+#[test]
+fn audit_hardening_camera_cards_xml_surgical_patching_and_windows_case_dups() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // Day-2 camera cards with identical camera folder layouts & filenames, different footage.
+    let day2_sony = write_deterministic_file(
+        &tmp.path().join("Day2Card/PRIVATE/M4ROOT/CLIP/C0001.MP4"),
+        18_000,
+        91,
+    );
+    let _day2_canon = write_deterministic_file(
+        &tmp.path().join("Day2Canon/DCIM/100CANON/MVI_0001.MP4"),
+        22_000,
+        92,
+    );
+    let graded_replacement =
+        write_deterministic_file(&tmp.path().join("Recovered/GradedShot.mov"), 16_000, 93);
+
+    // Custom XML exercising:
+    // - Sony Day-1 & Canon Day-1 clips without size/hash (must NOT auto-relink at High!)
+    // - Nested <Effect><LUT><FilePath> before direct <FilePath Encoding="UTF-8" Version="1"/>
+    // - Empty <ActualMediaFilePath/> without IsSynthetic (must surface as Offline, not Synthetic!)
+    // - Two offline Windows paths differing only in case (must detect ExactPath duplicate!)
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Media ObjectID="1" ObjectUID="u-1">
+    <Title>Sony Day1</Title>
+    <ActualMediaFilePath>D:\Day1Card\PRIVATE\M4ROOT\CLIP\C0001.MP4</ActualMediaFilePath>
+    <FilePath>D:\Day1Card\PRIVATE\M4ROOT\CLIP\C0001.MP4</FilePath>
+  </Media>
+  <Media ObjectID="2" ObjectUID="u-2">
+    <Title>Canon Day1</Title>
+    <ActualMediaFilePath>E:\Day1Canon\DCIM\100CANON\MVI_0001.MP4</ActualMediaFilePath>
+    <FilePath>E:\Day1Canon\DCIM\100CANON\MVI_0001.MP4</FilePath>
+  </Media>
+  <Media ObjectID="3" ObjectUID="u-3">
+    <Title>Graded With LUT</Title>
+    <Effects><LUT><FilePath>/luts/Kodak2383.cube</FilePath></LUT></Effects>
+    <ActualMediaFilePath>/missing/GradedShot.mov</ActualMediaFilePath>
+    <FilePath Encoding="UTF-8" Version="1"/>
+  </Media>
+  <Media ObjectID="4" ObjectUID="u-4">
+    <Title>Lost Empty Tag Clip</Title>
+    <ActualMediaFilePath/>
+  </Media>
+  <Media ObjectID="5" ObjectUID="u-5">
+    <Title>Win Case Dup A</Title>
+    <ActualMediaFilePath>D:\Client\Footage\Interview.mp4</ActualMediaFilePath>
+  </Media>
+  <Media ObjectID="6" ObjectUID="u-6">
+    <Title>Win Case Dup B</Title>
+    <ActualMediaFilePath>d:\client\footage\INTERVIEW.MP4</ActualMediaFilePath>
+  </Media>
+</PremiereData>"#;
+
+    let prproj = tmp.path().join("hardening.prproj");
+    write_prproj(&prproj, xml, false);
+    let project = load_project(&prproj).expect("load");
+    let report = analyze_project(
+        &project,
+        &AnalyzeOptions {
+            search_dirs: vec![tmp.path().to_path_buf()],
+            include_cache: false,
+            ..AnalyzeOptions::default()
+        },
+    )
+    .expect("analyze");
+
+    // 1. Day-2 camera cards must NEVER produce High/Exact automatic relink actions without size/hash.
+    assert!(
+        actions_from_report(&report, MatchConfidence::High).is_empty(),
+        "unverified filename/camera-card matches must never auto-relink at High"
+    );
+    let sony = report
+        .missing_media
+        .iter()
+        .find(|m| m.object_id == "1")
+        .expect("sony");
+    assert_eq!(
+        sony.best_suggestion().expect("sony sugg").candidate_path,
+        day2_sony
+    );
+    assert_eq!(
+        sony.best_suggestion().expect("sony sugg").confidence,
+        MatchConfidence::Low
+    );
+
+    // 2. Empty <ActualMediaFilePath/> clip is surfaced as Offline, NOT Synthetic.
+    assert_eq!(report.summary.synthetic_media, 0);
+    assert!(report.missing_media.iter().any(|m| m.object_id == "4"));
+
+    // 3. Windows case-differing offline paths are caught as an ExactPath duplicate group.
+    assert!(report.duplicates.iter().any(|g| {
+        g.kind == DuplicateKind::ExactPath
+            && g.entries.iter().any(|e| e.object_id == "5")
+            && g.entries.iter().any(|e| e.object_id == "6")
+    }));
+
+    // 4. Surgical repair on ObjectID=3 preserves nested LUT <FilePath> and expands direct
+    //    <FilePath Encoding="UTF-8" Version="1"/> without dropping its attributes.
+    let repaired = tmp.path().join("hardening_repaired.prproj");
+    let plan = build_repair_plan(
+        &project,
+        vec![projmedic::core::model::RelinkAction {
+            object_id: "3".into(),
+            original_path: "/missing/GradedShot.mov".into(),
+            new_path: graded_replacement,
+            confidence: MatchConfidence::Exact,
+            reasons: Vec::new(),
+        }],
+        Some(repaired.clone()),
+        None,
+        false,
+    )
+    .expect("plan");
+    let outcome = execute_repair(&project, &plan).expect("repair");
+    assert!(outcome.verified_ok);
+
+    let repaired_xml = fs::read_to_string(&repaired).expect("read repaired");
+    assert!(
+        repaired_xml.contains("<LUT><FilePath>/luts/Kodak2383.cube</FilePath></LUT>"),
+        "nested LUT <FilePath> must remain untouched"
+    );
+    assert!(
+        repaired_xml.contains(r#"<FilePath Encoding="UTF-8" Version="1">"#),
+        "self-closing direct <FilePath> must retain its attributes when expanded"
+    );
 }

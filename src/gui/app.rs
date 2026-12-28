@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::{Color32, ProgressBar, ScrollArea, TextEdit, Ui};
 
@@ -9,7 +9,7 @@ use crate::core::model::{
     AnalysisReport, AnalyzedMediaItem, Language, MatchConfidence, PremiereProject, RelinkAction,
     RepairOutcome,
 };
-use crate::core::repair::default_output_path;
+use crate::core::repair::{default_output_path, ensure_not_same_file, write_atomic_text_file};
 use crate::gui::rtl;
 use crate::gui::theme::{Palette, apply_theme, card_frame};
 use crate::gui::worker::{BackgroundWorker, WorkerRequest, WorkerResponse};
@@ -56,8 +56,8 @@ pub struct ProjMedicApp {
     include_os_cache: bool,
     fingerprint_path: Option<PathBuf>,
 
-    project: Option<PremiereProject>,
-    report: Option<AnalysisReport>,
+    project: Option<Arc<PremiereProject>>,
+    report: Option<Arc<AnalysisReport>>,
     last_repair: Option<RepairOutcome>,
 
     /// Selected missing-media `object_id`s to include in the repair copy.
@@ -73,7 +73,8 @@ pub struct ProjMedicApp {
     custom_backup_dir: String,
 
     filter_query: String,
-    busy: Option<BusyKind>,
+    latest_analyze_id: u64,
+    busy: Option<(u64, BusyKind)>,
     status_message: Option<(String, bool)>, // (message, is_error)
     worker: BackgroundWorker,
 }
@@ -102,6 +103,7 @@ impl ProjMedicApp {
             custom_output_path: String::new(),
             custom_backup_dir: String::new(),
             filter_query: String::new(),
+            latest_analyze_id: 0,
             busy: None,
             status_message: None,
             worker,
@@ -119,9 +121,12 @@ impl ProjMedicApp {
         let Some(ref project_path) = self.project_path else {
             return;
         };
-        self.busy = Some(BusyKind::Analyzing);
+        let request_id = self.worker.next_request_id();
+        self.latest_analyze_id = request_id;
+        self.busy = Some((request_id, BusyKind::Analyzing));
         self.status_message = None;
         self.worker.send(WorkerRequest::Analyze {
+            request_id,
             project_path: project_path.clone(),
             options: AnalyzeOptions {
                 search_dirs: self.search_dirs.clone(),
@@ -137,7 +142,7 @@ impl ProjMedicApp {
     }
 
     fn trigger_repair(&mut self, dry_run: bool) {
-        let Some(ref project) = self.project else {
+        let Some(project) = self.project.as_ref().map(Arc::clone) else {
             return;
         };
         let actions = self.collect_selected_actions();
@@ -158,10 +163,12 @@ impl ProjMedicApp {
             }
         };
 
-        self.busy = Some(BusyKind::Repairing);
+        let request_id = self.worker.next_request_id();
+        self.busy = Some((request_id, BusyKind::Repairing));
         self.status_message = None;
         self.worker.send(WorkerRequest::Repair {
-            project: Box::new(project.clone()),
+            request_id,
+            project,
             actions,
             output_path,
             backup_dir,
@@ -230,69 +237,96 @@ impl ProjMedicApp {
 
     fn poll_worker(&mut self) {
         while let Some(resp) = self.worker.try_recv() {
+            self.apply_worker_response(resp);
+        }
+    }
+
+    fn apply_worker_response(&mut self, resp: WorkerResponse) {
+        let resp_id = resp.request_id();
+        if self.busy.as_ref().is_some_and(|(id, _)| *id == resp_id) {
             self.busy = None;
-            match resp {
-                WorkerResponse::Analyzed(Ok((proj, report))) => {
-                    self.custom_output_path =
-                        default_output_path(&proj.source_path).display().to_string();
-                    self.project = Some(*proj);
-                    self.report = Some(*report);
-                    self.chosen_suggestion_idx.clear();
-                    self.manual_overrides.clear();
-                    self.select_by_confidence(MatchConfidence::High);
-                    self.status_message = Some((
-                        match self.language {
-                            Language::En => "Project analysis completed.".to_owned(),
-                            Language::Ar => "تم فحص المشروع بنجاح.".to_owned(),
-                        },
-                        false,
-                    ));
+        }
+        match resp {
+            WorkerResponse::Analyzed { request_id, result } => {
+                // Never allow a stale Analyze response to clobber a newer project/options run.
+                if request_id != self.latest_analyze_id {
+                    return;
                 }
-                WorkerResponse::Repaired(Ok(outcome)) => {
-                    let msg = if outcome.dry_run {
-                        match self.language {
-                            Language::En => format!(
-                                "Dry-run verified: {} relinks ready ({} XML tags).",
-                                outcome.applied_actions.len(),
-                                outcome.xml_tags_updated
-                            ),
-                            Language::Ar => format!(
-                                "تمت المعاينة التجريبية: {} عملية إعادة ربط جاهزة ({} وسم XML).",
-                                outcome.applied_actions.len(),
-                                outcome.xml_tags_updated
-                            ),
-                        }
-                    } else {
-                        match self.language {
-                            Language::En => format!(
-                                "Safe repaired copy written and verified: {}",
-                                outcome.output_path.display()
-                            ),
-                            Language::Ar => format!(
-                                "تم حفظ النسخة المُصلحة والتحقق منها بنجاح: {}",
-                                outcome.output_path.display()
-                            ),
-                        }
-                    };
-                    self.last_repair = Some(outcome);
-                    self.status_message = Some((msg, false));
+                match result {
+                    Ok((proj, report)) => {
+                        self.custom_output_path =
+                            default_output_path(&proj.source_path).display().to_string();
+                        self.project = Some(proj);
+                        self.report = Some(report);
+                        self.chosen_suggestion_idx.clear();
+                        self.manual_overrides.clear();
+                        self.select_by_confidence(MatchConfidence::High);
+                        self.status_message = Some((
+                            match self.language {
+                                Language::En => "Project analysis completed.".to_owned(),
+                                Language::Ar => "تم فحص المشروع بنجاح.".to_owned(),
+                            },
+                            false,
+                        ));
+                    }
+                    Err(err) => {
+                        self.status_message = Some((err, true));
+                    }
                 }
-                WorkerResponse::FingerprintSaved(Ok((path, count))) => {
-                    let msg = match self.language {
-                        Language::En => {
-                            format!("Saved {count} media fingerprints to {}", path.display())
-                        }
-                        Language::Ar => {
-                            format!("تم حفظ {count} بصمة وسائط في {}", path.display())
-                        }
-                    };
-                    self.status_message = Some((msg, false));
-                }
-                WorkerResponse::Analyzed(Err(err))
-                | WorkerResponse::Repaired(Err(err))
-                | WorkerResponse::FingerprintSaved(Err(err)) => {
-                    self.status_message = Some((err, true));
-                }
+            }
+            WorkerResponse::Repaired {
+                result: Ok(outcome),
+                ..
+            } => {
+                let msg = if outcome.dry_run {
+                    match self.language {
+                        Language::En => format!(
+                            "Dry-run verified: {} relinks ready ({} XML tags).",
+                            outcome.applied_actions.len(),
+                            outcome.xml_tags_updated
+                        ),
+                        Language::Ar => format!(
+                            "تمت المعاينة التجريبية: {} عملية إعادة ربط جاهزة ({} وسم XML).",
+                            outcome.applied_actions.len(),
+                            outcome.xml_tags_updated
+                        ),
+                    }
+                } else {
+                    match self.language {
+                        Language::En => format!(
+                            "Safe repaired copy written and verified: {}",
+                            outcome.output_path.display()
+                        ),
+                        Language::Ar => format!(
+                            "تم حفظ النسخة المُصلحة والتحقق منها بنجاح: {}",
+                            outcome.output_path.display()
+                        ),
+                    }
+                };
+                self.last_repair = Some(outcome);
+                self.status_message = Some((msg, false));
+            }
+            WorkerResponse::FingerprintSaved {
+                result: Ok((path, count)),
+                ..
+            } => {
+                let msg = match self.language {
+                    Language::En => {
+                        format!("Saved {count} media fingerprints to {}", path.display())
+                    }
+                    Language::Ar => {
+                        format!("تم حفظ {count} بصمة وسائط في {}", path.display())
+                    }
+                };
+                self.status_message = Some((msg, false));
+            }
+            WorkerResponse::Repaired {
+                result: Err(err), ..
+            }
+            | WorkerResponse::FingerprintSaved {
+                result: Err(err), ..
+            } => {
+                self.status_message = Some((err, true));
             }
         }
     }
@@ -325,7 +359,7 @@ impl ProjMedicApp {
     }
 
     fn export_report_dialog(&mut self, format: ExportFormat) {
-        let Some(ref report) = self.report else {
+        let Some(report) = self.report.as_ref().map(Arc::clone) else {
             return;
         };
         let (ext, filter_name) = match format {
@@ -347,23 +381,15 @@ impl ProjMedicApp {
             .add_filter(filter_name, &[ext])
             .save_file()
         {
-            let content_res = match format {
-                ExportFormat::Html => Ok(render_html(
-                    report,
-                    self.last_repair.as_ref(),
-                    self.language,
-                )),
-                ExportFormat::Markdown => Ok(render_markdown(
-                    report,
-                    self.last_repair.as_ref(),
-                    self.language,
-                )),
-                ExportFormat::Json => {
-                    serde_json::to_string_pretty(report).map_err(|e| e.to_string())
-                }
-            };
-
-            match content_res.and_then(|c| fs::write(&path, c).map_err(|e| e.to_string())) {
+            let res = export_report_to_path(
+                self.project_path.as_deref(),
+                &report,
+                self.last_repair.as_ref(),
+                self.language,
+                format,
+                &path,
+            );
+            match res {
                 Ok(()) => {
                     let msg = match self.language {
                         Language::En => format!("Exported report to {}", path.display()),
@@ -543,6 +569,9 @@ impl ProjMedicApp {
         }
         if let Some(idx) = remove_search_idx {
             self.search_dirs.remove(idx);
+            if self.project_path.is_some() {
+                self.trigger_analyze();
+            }
         }
 
         ui.add_space(8.0);
@@ -572,6 +601,9 @@ impl ProjMedicApp {
         }
         if let Some(idx) = remove_cache_idx {
             self.cache_dirs.remove(idx);
+            if self.project_path.is_some() {
+                self.trigger_analyze();
+            }
         }
 
         ui.add_space(8.0);
@@ -588,27 +620,41 @@ impl ProjMedicApp {
                 self.trigger_analyze();
             }
         }
-        if let Some(ref fp) = self.fingerprint_path.clone() {
+        let mut remove_fingerprint = false;
+        if let Some(ref fp) = self.fingerprint_path {
             ui.horizontal(|ui| {
                 if ui.small_button("×").clicked() {
-                    self.fingerprint_path = None;
+                    remove_fingerprint = true;
                 }
                 rtl::path_label(ui, &fp.display().to_string(), palette.ok);
             });
         }
+        if remove_fingerprint {
+            self.fingerprint_path = None;
+            if self.project_path.is_some() {
+                self.trigger_analyze();
+            }
+        }
 
-        if let Some(ref proj) = self.project
+        if let Some(proj) = self.project.as_ref().map(Arc::clone)
             && rtl::button(ui, l.btn_save_fingerprint, rtl_mode).clicked()
             && let Some(save_path) = rfd::FileDialog::new()
                 .set_file_name("project.projmedic.json")
                 .add_filter("JSON", &["json"])
                 .save_file()
         {
-            self.busy = Some(BusyKind::Fingerprinting);
-            self.worker.send(WorkerRequest::SaveFingerprint {
-                project: Box::new(proj.clone()),
-                output_path: save_path,
-            });
+            if let Err(err) = ensure_not_same_file(&proj.source_path, &save_path) {
+                self.status_message = Some((err.to_string(), true));
+            } else {
+                let request_id = self.worker.next_request_id();
+                self.busy = Some((request_id, BusyKind::Fingerprinting));
+                self.status_message = None;
+                self.worker.send(WorkerRequest::SaveFingerprint {
+                    request_id,
+                    project: proj,
+                    output_path: save_path,
+                });
+            }
         }
     }
 
@@ -618,7 +664,7 @@ impl ProjMedicApp {
 
         egui::CentralPanel::default().show(ui, |ui| {
             // Busy or Status banner
-            if let Some(ref busy) = self.busy {
+            if let Some((_, ref busy)) = self.busy {
                 let text = match busy {
                     BusyKind::Analyzing | BusyKind::Fingerprinting => l.busy_analyzing,
                     BusyKind::Repairing => l.busy_repairing,
@@ -676,7 +722,7 @@ impl ProjMedicApp {
     }
 
     fn render_dashboard_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        let Some(report) = self.report.clone() else {
+        let Some(report) = self.report.as_ref().map(Arc::clone) else {
             return;
         };
         let lang = self.language;
@@ -804,7 +850,7 @@ impl ProjMedicApp {
     }
 
     fn render_missing_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        let Some(report) = self.report.clone() else {
+        let Some(report) = self.report.as_ref().map(Arc::clone) else {
             return;
         };
         let lang = self.language;
@@ -824,9 +870,15 @@ impl ProjMedicApp {
         // Filter & bulk selection controls
         card_frame(palette).show(ui, |ui| {
             ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
+                let hint_job = rtl::bidi_layout_job(
+                    l.filter_placeholder,
+                    rtl_mode,
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    ui.visuals().weak_text_color(),
+                );
                 ui.add(
                     TextEdit::singleline(&mut self.filter_query)
-                        .hint_text(l.filter_placeholder)
+                        .hint_text(hint_job)
                         .desired_width(240.0),
                 );
                 if rtl::button(ui, l.btn_select_high_conf, rtl_mode).clicked() {
@@ -961,7 +1013,7 @@ impl ProjMedicApp {
     }
 
     fn render_duplicates_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        let Some(report) = self.report.clone() else {
+        let Some(report) = self.report.as_ref().map(Arc::clone) else {
             return;
         };
         let lang = self.language;
@@ -1011,7 +1063,7 @@ impl ProjMedicApp {
     }
 
     fn render_unused_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        let Some(report) = self.report.clone() else {
+        let Some(report) = self.report.as_ref().map(Arc::clone) else {
             return;
         };
         let lang = self.language;
@@ -1054,7 +1106,7 @@ impl ProjMedicApp {
     }
 
     fn render_cache_tab(&mut self, ui: &mut Ui, palette: Palette) {
-        let Some(report) = self.report.clone() else {
+        let Some(report) = self.report.as_ref().map(Arc::clone) else {
             return;
         };
         let lang = self.language;
@@ -1064,7 +1116,7 @@ impl ProjMedicApp {
         rtl::heading(ui, l.cache_heading, rtl_mode);
         ui.add_space(6.0);
 
-        let Some(cache) = report.cache else {
+        let Some(ref cache) = report.cache else {
             card_frame(palette).show(ui, |ui| {
                 rtl::muted(ui, l.no_cache_found, rtl_mode);
             });
@@ -1278,6 +1330,28 @@ enum ExportFormat {
     Json,
 }
 
+fn export_report_to_path(
+    loaded_project_path: Option<&Path>,
+    report: &AnalysisReport,
+    last_repair: Option<&RepairOutcome>,
+    language: Language,
+    format: ExportFormat,
+    dest_path: &Path,
+) -> Result<(), String> {
+    ensure_not_same_file(&report.project_path, dest_path).map_err(|e| e.to_string())?;
+    if let Some(loaded_path) = loaded_project_path {
+        ensure_not_same_file(loaded_path, dest_path).map_err(|e| e.to_string())?;
+    }
+
+    let content = match format {
+        ExportFormat::Html => render_html(report, last_repair, language),
+        ExportFormat::Markdown => render_markdown(report, last_repair, language),
+        ExportFormat::Json => serde_json::to_string_pretty(report).map_err(|e| e.to_string())?,
+    };
+
+    write_atomic_text_file(dest_path, &content).map_err(|e| e.to_string())
+}
+
 impl eframe::App for ProjMedicApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_worker();
@@ -1287,5 +1361,131 @@ impl eframe::App for ProjMedicApp {
         self.render_top_bar(ui, palette);
         self.render_sidebar(ui, palette);
         self.render_central(ui, palette);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::core::analyzer::{AnalyzeOptions, analyze_project};
+    use crate::core::prproj::parse_project_xml;
+    use tempfile::TempDir;
+
+    fn make_test_project_and_report(
+        prproj: &Path,
+        xml: &str,
+    ) -> (Arc<PremiereProject>, Arc<AnalysisReport>) {
+        fs::write(prproj, xml).expect("write prproj");
+        let proj =
+            parse_project_xml(prproj, xml.to_owned(), false, xml.len() as u64).expect("parse xml");
+        let rep = analyze_project(
+            &proj,
+            &AnalyzeOptions {
+                include_cache: false,
+                ..AnalyzeOptions::default()
+            },
+        )
+        .expect("analyze");
+        (Arc::new(proj), Arc::new(rep))
+    }
+
+    #[test]
+    fn export_report_to_path_refuses_to_overwrite_loaded_prproj_and_writes_atomically() {
+        let tmp = TempDir::new().expect("tempdir");
+        let prproj = tmp.path().join("edit.prproj");
+        let xml =
+            r#"<?xml version="1.0" encoding="UTF-8"?><PremiereData Version="3"></PremiereData>"#;
+        let (_proj, report) = make_test_project_and_report(&prproj, xml);
+
+        for fmt in [
+            ExportFormat::Html,
+            ExportFormat::Markdown,
+            ExportFormat::Json,
+        ] {
+            let err =
+                export_report_to_path(Some(&prproj), &report, None, Language::En, fmt, &prproj)
+                    .expect_err("must refuse overwriting loaded .prproj");
+            assert!(err.contains("Refusing to overwrite"));
+            assert_eq!(fs::read_to_string(&prproj).expect("read prproj"), xml);
+        }
+
+        let safe_html = tmp.path().join("out").join("report.html");
+        export_report_to_path(
+            Some(&prproj),
+            &report,
+            None,
+            Language::Ar,
+            ExportFormat::Html,
+            &safe_html,
+        )
+        .expect("atomic export");
+        let html = fs::read_to_string(&safe_html).expect("read html");
+        assert!(html.contains(r#"dir="rtl""#));
+    }
+
+    #[test]
+    fn stale_analyze_response_does_not_clobber_newer_state_or_clear_busy() {
+        let tmp = TempDir::new().expect("tempdir");
+        let xml =
+            r#"<?xml version="1.0" encoding="UTF-8"?><PremiereData Version="3"></PremiereData>"#;
+        let p_old = tmp.path().join("old.prproj");
+        let p_new = tmp.path().join("new.prproj");
+        let (proj_old, rep_old) = make_test_project_and_report(&p_old, xml);
+        let (proj_new, rep_new) = make_test_project_and_report(&p_new, xml);
+
+        let mut app = ProjMedicApp {
+            language: Language::En,
+            dark_mode: true,
+            active_tab: ActiveTab::Dashboard,
+            project_path: Some(p_new.clone()),
+            search_dirs: Vec::new(),
+            cache_dirs: Vec::new(),
+            include_os_cache: false,
+            fingerprint_path: None,
+            project: None,
+            report: None,
+            last_repair: None,
+            selected_relinks: BTreeSet::new(),
+            chosen_suggestion_idx: BTreeMap::new(),
+            manual_overrides: BTreeMap::new(),
+            custom_output_path: String::new(),
+            custom_backup_dir: String::new(),
+            filter_query: String::new(),
+            latest_analyze_id: 2,
+            busy: Some((2, BusyKind::Analyzing)),
+            status_message: None,
+            worker: BackgroundWorker::spawn(egui::Context::default()),
+        };
+
+        // Stale response (id=1) arrives while id=2 is active -> ignored, busy remains set.
+        app.apply_worker_response(WorkerResponse::Analyzed {
+            request_id: 1,
+            result: Ok((proj_old, rep_old)),
+        });
+        assert!(app.project.is_none());
+        assert!(app.report.is_none());
+        assert_eq!(app.busy, Some((2, BusyKind::Analyzing)));
+
+        // Stale error response (id=1) also ignored.
+        app.apply_worker_response(WorkerResponse::Analyzed {
+            request_id: 1,
+            result: Err("stale error".to_owned()),
+        });
+        assert!(app.status_message.is_none());
+        assert_eq!(app.busy, Some((2, BusyKind::Analyzing)));
+
+        // Current response (id=2) applies cleanly and clears busy.
+        app.apply_worker_response(WorkerResponse::Analyzed {
+            request_id: 2,
+            result: Ok((proj_new, rep_new)),
+        });
+        assert_eq!(
+            app.project.as_ref().map(|p| p.source_path.as_path()),
+            Some(p_new.as_path())
+        );
+        assert!(app.report.is_some());
+        assert!(app.busy.is_none());
     }
 }

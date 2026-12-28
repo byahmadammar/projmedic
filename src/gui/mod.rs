@@ -3,8 +3,9 @@ pub mod rtl;
 pub mod theme;
 pub mod worker;
 
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -12,34 +13,68 @@ use egui::{FontData, FontDefinitions, FontFamily};
 
 pub use self::app::{GuiLaunchConfig, ProjMedicApp};
 
-/// Candidate system font paths covering crisp Arabic OpenType shaping + Latin across
-/// Linux, Windows, and macOS.
-const ARABIC_SYSTEM_FONT_CANDIDATES: &[&str] = &[
-    // Linux (Noto Sans Arabic, Cairo, DejaVu Sans, FreeSerif)
+/// Static Linux and macOS system font candidates covering crisp Arabic OpenType shaping + Latin
+/// (Debian/Ubuntu, Fedora/RHEL, Arch Linux, and macOS).
+const UNIX_ARABIC_FONT_CANDIDATES: &[&str] = &[
+    // Debian / Ubuntu (Noto Sans Arabic, Cairo, DejaVu Sans, FreeSerif)
     "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
     "/usr/share/fonts/opentype/noto/NotoSansArabic-Regular.ttf",
+    // Fedora / RHEL
+    "/usr/share/fonts/google-noto/NotoSansArabic-Regular.ttf",
+    "/usr/share/fonts/google-noto-vf/NotoSansArabic[wght].ttf",
+    "/usr/share/fonts/google-noto-sans-arabic-fonts/NotoSansArabic-Regular.ttf",
+    "/usr/share/fonts/google-noto-sans-arabic-vf-fonts/NotoSansArabic[wght].ttf",
+    // Arch Linux
+    "/usr/share/fonts/noto/NotoSansArabic-Regular.ttf",
+    "/usr/share/fonts/noto/NotoSansArabic-Medium.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+    // Other Linux fallbacks
     "/usr/share/fonts/truetype/cairo/Cairo-Regular.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf",
     "/usr/share/fonts/truetype/freefont/FreeSerif.ttf",
-    // Windows
-    r"C:\Windows\Fonts\segoeui.ttf",
-    r"C:\Windows\Fonts\tahoma.ttf",
-    r"C:\Windows\Fonts\arial.ttf",
     // macOS
     "/System/Library/Fonts/Supplemental/Arial.ttf",
     "/System/Library/Fonts/GeezaPro.ttc",
     "/Library/Fonts/Arial Unicode.ttf",
 ];
 
+const WINDOWS_ARABIC_FONT_FILES: &[&str] = &["segoeui.ttf", "tahoma.ttf", "arial.ttf"];
+
+/// Resolves the Windows `Fonts` directory from `%SystemRoot%` or `%WINDIR%`, falling back to
+/// `C:\Windows\Fonts`.
+fn resolve_windows_fonts_dir(system_root: Option<&OsStr>, windir: Option<&OsStr>) -> PathBuf {
+    let root = system_root
+        .filter(|v| !v.is_empty())
+        .or_else(|| windir.filter(|v| !v.is_empty()))
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join("Fonts")
+}
+
+fn system_arabic_font_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = UNIX_ARABIC_FONT_CANDIDATES
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+
+    let sys_root = std::env::var_os("SystemRoot");
+    let win_dir = std::env::var_os("WINDIR");
+    let win_fonts = resolve_windows_fonts_dir(sys_root.as_deref(), win_dir.as_deref());
+    for file_name in WINDOWS_ARABIC_FONT_FILES {
+        candidates.push(win_fonts.join(file_name));
+    }
+
+    candidates
+}
+
 /// Registers an Arabic-capable OpenType font into egui's font fallback chains so Arabic
 /// text shapes cleanly via `harfrust` on all desktop platforms.
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
 
-    for candidate in ARABIC_SYSTEM_FONT_CANDIDATES {
-        let path = Path::new(candidate);
+    for path in system_arabic_font_candidates() {
         if path.is_file()
-            && let Ok(bytes) = fs::read(path)
+            && let Ok(bytes) = fs::read(&path)
         {
             fonts.font_data.insert(
                 "projmedic_arabic".to_owned(),
@@ -125,5 +160,35 @@ mod tests {
             });
         });
         light_out.textures_delta.clear();
+    }
+
+    #[test]
+    fn resolves_windows_fonts_dir_from_env_with_fallback_and_includes_linux_distros() {
+        assert_eq!(
+            resolve_windows_fonts_dir(Some(OsStr::new(r"D:\Win")), Some(OsStr::new(r"E:\Win"))),
+            PathBuf::from(r"D:\Win").join("Fonts")
+        );
+        assert_eq!(
+            resolve_windows_fonts_dir(None, Some(OsStr::new(r"E:\Windows"))),
+            PathBuf::from(r"E:\Windows").join("Fonts")
+        );
+        assert_eq!(
+            resolve_windows_fonts_dir(Some(OsStr::new("")), None),
+            PathBuf::from(r"C:\Windows").join("Fonts")
+        );
+        assert_eq!(
+            resolve_windows_fonts_dir(None, None),
+            PathBuf::from(r"C:\Windows").join("Fonts")
+        );
+
+        let candidates = system_arabic_font_candidates();
+        assert!(candidates.iter().any(|p| {
+            p.to_string_lossy()
+                .contains("/usr/share/fonts/google-noto/NotoSansArabic-Regular.ttf")
+        }));
+        assert!(candidates.iter().any(|p| {
+            p.to_string_lossy()
+                .contains("/usr/share/fonts/noto/NotoSansArabic-Regular.ttf")
+        }));
     }
 }

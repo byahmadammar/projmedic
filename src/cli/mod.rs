@@ -1,7 +1,5 @@
 pub mod display;
 
-use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -14,6 +12,7 @@ use crate::core::model::{Language, MatchConfidence};
 use crate::core::prproj::load_project;
 use crate::core::repair::{
     actions_from_report, build_repair_plan, ensure_not_same_file, execute_repair,
+    write_atomic_text_file,
 };
 use crate::report::html::render_html;
 use crate::report::markdown::render_markdown;
@@ -555,33 +554,6 @@ fn cmd_gui(_args: GuiArgs) -> Result<()> {
 }
 
 fn write_text_file(path: &Path, content: &str) -> Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create directory {}", parent.display()))?;
-    }
-    let parent_dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut tmp = tempfile::NamedTempFile::new_in(parent_dir)
-        .with_context(|| format!("Failed to create temp file for {}", path.display()))?;
-    tmp.write_all(content.as_bytes())
-        .with_context(|| format!("Failed to write file {}", path.display()))?;
-    tmp.flush()
-        .with_context(|| format!("Failed to flush file {}", path.display()))?;
-    tmp.as_file()
-        .sync_all()
-        .with_context(|| format!("Failed to sync file {}", path.display()))?;
-    tmp.persist(path)
-        .map_err(|err| err.error)
-        .with_context(|| format!("Failed to persist file {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("Failed to set permissions on {}", path.display()))?;
-    }
-    Ok(())
+    write_atomic_text_file(path, content)
+        .with_context(|| format!("Failed to write file {}", path.display()))
 }

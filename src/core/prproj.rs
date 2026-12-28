@@ -287,12 +287,15 @@ pub fn parse_project_xml(
                     in_bin_items_depth = Some(depth);
                 }
 
-                // Capture path fields inside `<Media>` with exact byte spans.
-                if let Some(&(_, media_idx)) = active_media_stack.last() {
-                    if matches!(
-                        tag_name.as_str(),
-                        "ActualMediaFilePath" | "FilePath" | "RelativePath"
-                    ) {
+                // Capture direct-child path fields inside `<Media>` with exact byte spans so
+                // nested effect/LUT `<FilePath>` elements are never mis-targeted.
+                if let Some(&(media_depth, media_idx)) = active_media_stack.last() {
+                    if depth == media_depth + 1
+                        && matches!(
+                            tag_name.as_str(),
+                            "ActualMediaFilePath" | "FilePath" | "RelativePath"
+                        )
+                    {
                         active_path_capture = Some((
                             depth,
                             media_idx,
@@ -340,8 +343,11 @@ pub fn parse_project_xml(
                     );
                 }
 
-                // Self-closing path tag like `<RelativePath/>` or `<FilePath/>` inside `<Media>`.
-                if let Some(&(_, media_idx)) = active_media_stack.last()
+                // Self-closing direct-child path tag like `<RelativePath/>` or `<FilePath/>`
+                // inside `<Media>` (`Event::Empty` does not increment `depth`, so direct children
+                // sit at `depth == media_depth`).
+                if let Some(&(media_depth, media_idx)) = active_media_stack.last()
+                    && depth == media_depth
                     && matches!(
                         tag_name.as_str(),
                         "ActualMediaFilePath" | "FilePath" | "RelativePath"
@@ -735,16 +741,10 @@ fn is_synthetic_media(item: &MediaItem) -> bool {
             return true;
         }
     }
-    match item.primary_original_path() {
-        None => true,
-        Some(path) => {
-            let lower = path.trim().to_ascii_lowercase();
-            lower.is_empty()
-                || lower.starts_with("synthetic://")
-                || lower.starts_with("ae://")
-                || lower.starts_with("::")
-        }
-    }
+    item.primary_original_path().is_some_and(|path| {
+        let lower = path.trim().to_ascii_lowercase();
+        lower.starts_with("synthetic://") || lower.starts_with("ae://") || lower.starts_with("::")
+    })
 }
 
 fn resolve_node_neighbors(
@@ -914,4 +914,90 @@ fn collect_media_under_item(
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ignores_nested_effect_and_lut_file_paths_inside_media() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Media ObjectID="1" ObjectUID="u-1">
+    <Title>Graded Clip</Title>
+    <ImporterPrefs>
+      <LUT><FilePath>/luts/Rec709.cube</FilePath></LUT>
+      <NestedEmpty><ActualMediaFilePath/><RelativePath/></NestedEmpty>
+    </ImporterPrefs>
+    <ActualMediaFilePath>/media/real_clip.mov</ActualMediaFilePath>
+    <FilePath>/media/real_clip.mov</FilePath>
+    <RelativePath>media/real_clip.mov</RelativePath>
+  </Media>
+</PremiereData>"#;
+
+        let proj = parse_project_xml(
+            Path::new("test.prproj"),
+            xml.to_owned(),
+            false,
+            xml.len() as u64,
+        )
+        .expect("parse xml");
+        assert_eq!(proj.media_items.len(), 1);
+        let item = &proj.media_items[0];
+        assert_eq!(
+            item.actual_media_file_path.as_deref(),
+            Some("/media/real_clip.mov")
+        );
+        assert_eq!(item.file_path.as_deref(), Some("/media/real_clip.mov"));
+        assert_eq!(item.relative_path.as_deref(), Some("media/real_clip.mov"));
+
+        let fp_span = item.file_path_span.as_ref().expect("file_path_span");
+        assert_eq!(
+            &proj.raw_xml[fp_span.start..fp_span.end],
+            "/media/real_clip.mov"
+        );
+    }
+
+    #[test]
+    fn empty_actual_media_path_is_not_classified_as_synthetic() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Media ObjectID="1" ObjectUID="u-offline">
+    <Title>Offline Clip With Empty Tag</Title>
+    <ActualMediaFilePath/>
+    <FilePath></FilePath>
+  </Media>
+  <Media ObjectID="2" ObjectUID="u-synth-flag">
+    <Title>Synthetic Explicit</Title>
+    <IsSynthetic>true</IsSynthetic>
+    <ActualMediaFilePath/>
+  </Media>
+  <Media ObjectID="3" ObjectUID="u-synth-imp">
+    <Title>Color Matte</Title>
+    <ImporterID>ImporterColorMatte</ImporterID>
+  </Media>
+  <Media ObjectID="4" ObjectUID="u-synth-uri">
+    <Title>Synthetic URI</Title>
+    <ActualMediaFilePath>synthetic://bars-and-tone</ActualMediaFilePath>
+  </Media>
+</PremiereData>"#;
+
+        let proj = parse_project_xml(
+            Path::new("test.prproj"),
+            xml.to_owned(),
+            false,
+            xml.len() as u64,
+        )
+        .expect("parse xml");
+        assert_eq!(proj.media_items.len(), 4);
+        assert!(
+            !proj.media_items[0].is_synthetic,
+            "real offline clip with empty <ActualMediaFilePath/> must not be synthetic"
+        );
+        assert!(proj.media_items[0].actual_path_span.is_some());
+        assert!(proj.media_items[1].is_synthetic);
+        assert!(proj.media_items[2].is_synthetic);
+        assert!(proj.media_items[3].is_synthetic);
+    }
 }

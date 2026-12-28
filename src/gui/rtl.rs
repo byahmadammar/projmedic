@@ -1,4 +1,4 @@
-use egui::text::{LayoutJob, TextFormat};
+use egui::text::{ByteIndex, LayoutJob, LayoutSection, TextFormat};
 use egui::{Align, Color32, FontFamily, FontId, Layout, Response, Ui};
 use unicode_bidi::{BidiInfo, Level};
 
@@ -101,6 +101,21 @@ fn mirror_neutral_rtl_run(s: &str) -> String {
         .collect()
 }
 
+/// Pushes a single unmerged [`LayoutSection`] into `job`, avoiding `LayoutJob::append`'s
+/// automatic merging of adjacent sections with identical [`TextFormat`] (which would collapse
+/// UAX #9 visual runs back into a single string in `epaint` 0.38+).
+fn push_unmerged_section(job: &mut LayoutJob, text: &str, format: TextFormat) {
+    let start = job.text.len();
+    job.text.push_str(text);
+    let end = job.text.len();
+    job.sections.push(LayoutSection {
+        leading_space: 0.0,
+        wrap_indent: 0.0,
+        byte_range: ByteIndex(start)..ByteIndex(end),
+        format,
+    });
+}
+
 /// Builds an egui [`LayoutJob`] with exact UAX #9 visual run order and `HarfRust` shaping.
 pub fn bidi_layout_job(text: &str, rtl: bool, font_id: FontId, color: Color32) -> LayoutJob {
     let mut job = LayoutJob {
@@ -109,13 +124,14 @@ pub fn bidi_layout_job(text: &str, rtl: bool, font_id: FontId, color: Color32) -
     };
 
     let runs = compute_visual_runs(text, rtl);
+    let format = TextFormat::simple(font_id, color);
     if runs.is_empty() {
-        job.append("", 0.0, TextFormat::simple(font_id, color));
+        push_unmerged_section(&mut job, "", format);
         return job;
     }
 
     for run in runs {
-        job.append(&run.text, 0.0, TextFormat::simple(font_id.clone(), color));
+        push_unmerged_section(&mut job, &run.text, format.clone());
     }
     job
 }
@@ -255,5 +271,34 @@ mod tests {
     fn detects_arabic_script() {
         assert!(contains_rtl_script("فحص المشروع"));
         assert!(!contains_rtl_script(r"C:\Footage\A001.mp4"));
+    }
+
+    #[test]
+    fn bidi_layout_job_preserves_unmerged_sections_for_mixed_arabic_and_ltr() {
+        for text in [
+            "وسائط مفقودة (12)",
+            "مشروع ProjMedic جاهز",
+            "صحة المشروع: 95 / 100",
+        ] {
+            let runs = compute_visual_runs(text, true);
+            assert!(
+                runs.len() > 1,
+                "expected multiple visual runs for '{text}', got {}",
+                runs.len()
+            );
+
+            let job = bidi_layout_job(text, true, FontId::proportional(14.0), Color32::WHITE);
+            assert_eq!(
+                job.sections.len(),
+                runs.len(),
+                "epaint must receive one unmerged LayoutSection per visual run for '{text}'"
+            );
+            for (section, run) in job.sections.iter().zip(&runs) {
+                assert_eq!(
+                    &job.text[section.byte_range.start.0..section.byte_range.end.0],
+                    run.text
+                );
+            }
+        }
     }
 }
