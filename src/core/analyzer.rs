@@ -33,6 +33,10 @@ pub struct AnalyzeOptions {
     pub max_suggestions: usize,
     /// Compute fast partial BLAKE3 hashes for online media to enable content-duplicate detection.
     pub compute_online_hashes: bool,
+    /// Allow scanning `.prproj` XML scratch paths resolving outside the project directory.
+    pub include_external_scratch_paths: bool,
+    /// Include unrelated project filenames from global OS cache folders in `CacheReport.largest_files`.
+    pub include_unrelated_cache_files: bool,
 }
 
 impl Default for AnalyzeOptions {
@@ -45,6 +49,8 @@ impl Default for AnalyzeOptions {
             fingerprint_path: None,
             max_suggestions: 5,
             compute_online_hashes: true,
+            include_external_scratch_paths: false,
+            include_unrelated_cache_files: false,
         }
     }
 }
@@ -185,6 +191,8 @@ pub fn analyze_project(
             &CacheScanOptions {
                 include_default_os_paths: options.include_default_cache_paths,
                 custom_dirs: options.cache_dirs.clone(),
+                include_external_scratch_paths: options.include_external_scratch_paths,
+                include_unrelated_cache_files: options.include_unrelated_cache_files,
             },
         ))
     } else {

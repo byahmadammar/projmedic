@@ -3,7 +3,6 @@ target/
 **/*.rs.bk
 *.pdb
 *.dSYM/
-Cargo.lock
 
 # ProjMedic repair backups & generated artifacts
 *.backup-*.prproj

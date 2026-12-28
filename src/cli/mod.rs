@@ -1,7 +1,8 @@
 pub mod display;
 
 use std::fs;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -11,7 +12,9 @@ use crate::core::cache::{CacheScanOptions, analyze_media_cache};
 use crate::core::hash::save_fingerprint;
 use crate::core::model::{Language, MatchConfidence};
 use crate::core::prproj::load_project;
-use crate::core::repair::{actions_from_report, build_repair_plan, execute_repair};
+use crate::core::repair::{
+    actions_from_report, build_repair_plan, ensure_not_same_file, execute_repair,
+};
 use crate::report::html::render_html;
 use crate::report::markdown::render_markdown;
 
@@ -116,6 +119,18 @@ pub struct InspectArgs {
     #[arg(long)]
     pub no_default_cache: bool,
 
+    /// Opt in to scanning scratch paths embedded in `.prproj` XML outside the project folder
+    #[arg(long)]
+    pub scan_project_scratch: bool,
+
+    /// Include unrelated project filenames from global OS cache folders in JSON `largest_files`
+    #[arg(long)]
+    pub include_unrelated_cache_files: bool,
+
+    /// Redact OS usernames and UNC server hostnames from paths in output
+    #[arg(long)]
+    pub redact_paths: bool,
+
     /// Optional sidecar .projmedic.json fingerprint for renamed-file partial-hash matching
     #[arg(short = 'f', long)]
     pub fingerprint: Option<PathBuf>,
@@ -174,6 +189,10 @@ pub struct RepairArgs {
     #[arg(long)]
     pub report_md: Option<PathBuf>,
 
+    /// Redact OS usernames and UNC hostnames in generated audit reports and JSON output
+    #[arg(long)]
+    pub redact_paths: bool,
+
     /// Language for terminal summary and generated reports
     #[arg(long, value_enum, default_value_t = LangArg::En)]
     pub lang: LangArg,
@@ -196,6 +215,18 @@ pub struct CacheArgs {
     /// Do not scan standard OS Adobe Common cache folders
     #[arg(long)]
     pub no_default_cache: bool,
+
+    /// Opt in to scanning scratch paths embedded in `.prproj` XML outside the project folder
+    #[arg(long)]
+    pub scan_project_scratch: bool,
+
+    /// Include unrelated project filenames from global OS cache folders in JSON `largest_files`
+    #[arg(long)]
+    pub include_unrelated_cache_files: bool,
+
+    /// Redact OS usernames and UNC hostnames from paths in output
+    #[arg(long)]
+    pub redact_paths: bool,
 
     /// Report language (en or ar)
     #[arg(long, value_enum, default_value_t = LangArg::En)]
@@ -235,6 +266,18 @@ pub struct ReportArgs {
     #[arg(long)]
     pub no_default_cache: bool,
 
+    /// Opt in to scanning scratch paths embedded in `.prproj` XML outside the project folder
+    #[arg(long)]
+    pub scan_project_scratch: bool,
+
+    /// Include unrelated project filenames from global OS cache folders in JSON `largest_files`
+    #[arg(long)]
+    pub include_unrelated_cache_files: bool,
+
+    /// Redact OS usernames and UNC hostnames from paths in exported reports
+    #[arg(long)]
+    pub redact_paths: bool,
+
     /// Optional sidecar .projmedic.json fingerprint
     #[arg(short = 'f', long)]
     pub fingerprint: Option<PathBuf>,
@@ -252,6 +295,10 @@ pub struct FingerprintArgs {
     /// Output JSON manifest path (defaults to `<project_stem>.projmedic.json`)
     #[arg(short = 'o', long)]
     pub output: Option<PathBuf>,
+
+    /// Redact OS usernames and UNC hostnames from `original_path` fields before saving
+    #[arg(long)]
+    pub redact_paths: bool,
 }
 
 #[derive(Debug, Args)]
@@ -283,7 +330,7 @@ pub fn run(cli: Cli) -> Result<()> {
 fn cmd_inspect(args: InspectArgs) -> Result<()> {
     let lang: Language = args.lang.into();
     let project = load_project(&args.project)?;
-    let report = analyze_project(
+    let raw_report = analyze_project(
         &project,
         &AnalyzeOptions {
             search_dirs: args.search_dirs,
@@ -293,8 +340,15 @@ fn cmd_inspect(args: InspectArgs) -> Result<()> {
             fingerprint_path: args.fingerprint,
             max_suggestions: args.max_suggestions,
             compute_online_hashes: true,
+            include_external_scratch_paths: args.scan_project_scratch,
+            include_unrelated_cache_files: args.include_unrelated_cache_files,
         },
     )?;
+    let report = if args.redact_paths {
+        crate::core::path_utils::redact_analysis_report(&raw_report)
+    } else {
+        raw_report
+    };
 
     let rendered = match args.format {
         OutputFormat::Table => format_analysis_terminal(&report, lang),
@@ -304,6 +358,7 @@ fn cmd_inspect(args: InspectArgs) -> Result<()> {
     };
 
     if let Some(out_path) = args.output {
+        ensure_not_same_file(&args.project, &out_path)?;
         write_text_file(&out_path, &rendered)?;
         println!("Report written to {}", out_path.display());
     } else {
@@ -319,6 +374,13 @@ fn cmd_inspect(args: InspectArgs) -> Result<()> {
 fn cmd_repair(args: RepairArgs) -> Result<()> {
     let lang: Language = args.lang.into();
     let min_conf: MatchConfidence = args.min_confidence.into();
+    if let Some(ref html_path) = args.report_html {
+        ensure_not_same_file(&args.project, html_path)?;
+    }
+    if let Some(ref md_path) = args.report_md {
+        ensure_not_same_file(&args.project, md_path)?;
+    }
+
     let project = load_project(&args.project)?;
     let report = analyze_project(
         &project,
@@ -330,6 +392,7 @@ fn cmd_repair(args: RepairArgs) -> Result<()> {
             fingerprint_path: args.fingerprint,
             max_suggestions: 5,
             compute_online_hashes: false,
+            ..AnalyzeOptions::default()
         },
     )?;
 
@@ -341,21 +404,42 @@ fn cmd_repair(args: RepairArgs) -> Result<()> {
         args.backup_dir.as_deref(),
         args.dry_run,
     )?;
-    let outcome = execute_repair(&project, &plan)?;
-
-    if let Some(html_path) = args.report_html {
-        let html = render_html(&report, Some(&outcome), lang);
-        write_text_file(&html_path, &html)?;
+    if let Some(ref html_path) = args.report_html {
+        ensure_not_same_file(&plan.backup_path, html_path)?;
+        ensure_not_same_file(&plan.output_path, html_path)?;
     }
-    if let Some(md_path) = args.report_md {
-        let md = render_markdown(&report, Some(&outcome), lang);
-        write_text_file(&md_path, &md)?;
+    if let Some(ref md_path) = args.report_md {
+        ensure_not_same_file(&plan.backup_path, md_path)?;
+        ensure_not_same_file(&plan.output_path, md_path)?;
+    }
+
+    let outcome = execute_repair(&project, &plan)?;
+    let display_report = if args.redact_paths {
+        crate::core::path_utils::redact_analysis_report(&report)
+    } else {
+        report
+    };
+    let display_outcome = if args.redact_paths {
+        crate::core::path_utils::redact_repair_outcome(&outcome)
+    } else {
+        outcome
+    };
+
+    if !args.dry_run {
+        if let Some(html_path) = args.report_html {
+            let html = render_html(&display_report, Some(&display_outcome), lang);
+            write_text_file(&html_path, &html)?;
+        }
+        if let Some(md_path) = args.report_md {
+            let md = render_markdown(&display_report, Some(&display_outcome), lang);
+            write_text_file(&md_path, &md)?;
+        }
     }
 
     if args.json {
-        println!("{}", serde_json::to_string_pretty(&outcome)?);
+        println!("{}", serde_json::to_string_pretty(&display_outcome)?);
     } else {
-        print!("{}", format_repair_terminal(&outcome, lang));
+        print!("{}", format_repair_terminal(&display_outcome, lang));
     }
 
     Ok(())
@@ -367,13 +451,20 @@ fn cmd_cache(args: CacheArgs) -> Result<()> {
         Some(ref path) => Some(load_project(path)?),
         None => None,
     };
-    let cache = analyze_media_cache(
+    let raw_cache = analyze_media_cache(
         project.as_ref(),
         &CacheScanOptions {
             include_default_os_paths: !args.no_default_cache,
             custom_dirs: args.cache_dirs,
+            include_external_scratch_paths: args.scan_project_scratch,
+            include_unrelated_cache_files: args.include_unrelated_cache_files,
         },
     );
+    let cache = if args.redact_paths {
+        crate::core::path_utils::redact_cache_report(&raw_cache)
+    } else {
+        raw_cache
+    };
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&cache)?);
@@ -384,9 +475,10 @@ fn cmd_cache(args: CacheArgs) -> Result<()> {
 }
 
 fn cmd_report(args: ReportArgs) -> Result<()> {
+    ensure_not_same_file(&args.project, &args.output)?;
     let lang: Language = args.lang.into();
     let project = load_project(&args.project)?;
-    let report = analyze_project(
+    let raw_report = analyze_project(
         &project,
         &AnalyzeOptions {
             search_dirs: args.search_dirs,
@@ -396,8 +488,15 @@ fn cmd_report(args: ReportArgs) -> Result<()> {
             fingerprint_path: args.fingerprint,
             max_suggestions: 5,
             compute_online_hashes: true,
+            include_external_scratch_paths: args.scan_project_scratch,
+            include_unrelated_cache_files: args.include_unrelated_cache_files,
         },
     )?;
+    let report = if args.redact_paths {
+        crate::core::path_utils::redact_analysis_report(&raw_report)
+    } else {
+        raw_report
+    };
 
     let content = match args.format {
         ReportFormat::Html => render_html(&report, None, lang),
@@ -412,7 +511,12 @@ fn cmd_report(args: ReportArgs) -> Result<()> {
 
 fn cmd_fingerprint(args: FingerprintArgs) -> Result<()> {
     let project = load_project(&args.project)?;
-    let fp = build_project_fingerprint(&project);
+    let raw_fp = build_project_fingerprint(&project);
+    let fp = if args.redact_paths {
+        crate::core::path_utils::redact_fingerprint(&raw_fp)
+    } else {
+        raw_fp
+    };
     let out_path = args.output.unwrap_or_else(|| {
         let parent = args
             .project
@@ -425,6 +529,7 @@ fn cmd_fingerprint(args: FingerprintArgs) -> Result<()> {
         parent.join(format!("{stem}.projmedic.json"))
     });
 
+    ensure_not_same_file(&args.project, &out_path)?;
     save_fingerprint(&out_path, &fp)?;
     println!(
         "Saved fingerprint with {} online media entries to {}",
@@ -449,13 +554,34 @@ fn cmd_gui(_args: GuiArgs) -> Result<()> {
     anyhow::bail!("ProjMedic was compiled without the 'gui' feature. Rebuild with --features gui.")
 }
 
-fn write_text_file(path: &std::path::Path, content: &str) -> Result<()> {
+fn write_text_file(path: &Path, content: &str) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         fs::create_dir_all(parent)
             .with_context(|| format!("Failed to create directory {}", parent.display()))?;
     }
-    fs::write(path, content).with_context(|| format!("Failed to write file {}", path.display()))?;
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(parent_dir)
+        .with_context(|| format!("Failed to create temp file for {}", path.display()))?;
+    tmp.write_all(content.as_bytes())
+        .with_context(|| format!("Failed to write file {}", path.display()))?;
+    tmp.flush()
+        .with_context(|| format!("Failed to flush file {}", path.display()))?;
+    tmp.as_file()
+        .sync_all()
+        .with_context(|| format!("Failed to sync file {}", path.display()))?;
+    tmp.persist(path)
+        .map_err(|err| err.error)
+        .with_context(|| format!("Failed to persist file {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("Failed to set permissions on {}", path.display()))?;
+    }
     Ok(())
 }

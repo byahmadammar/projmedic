@@ -93,27 +93,64 @@ pub fn compute_full_hash(path: &Path) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 * 1024];
     loop {
-        let read = file.read(&mut buf).map_err(|source| ProjMedicError::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        if read == 0 {
-            break;
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                hasher.update(&buf[..read]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(source) => {
+                return Err(ProjMedicError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                });
+            }
         }
-        hasher.update(&buf[..read]);
     }
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-/// Saves a [`ProjectFingerprint`] JSON manifest to disk.
+/// Saves a [`ProjectFingerprint`] JSON manifest atomically to disk.
 pub fn save_fingerprint(path: &Path, fp: &ProjectFingerprint) -> Result<()> {
-    let json = serde_json::to_string_pretty(fp).map_err(|source| ProjMedicError::Json {
+    use std::io::{BufWriter, Write};
+    use tempfile::NamedTempFile;
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|source| ProjMedicError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent_dir).map_err(|source| ProjMedicError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    std::fs::write(path, json).map_err(|source| ProjMedicError::Io {
+    {
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        serde_json::to_writer_pretty(&mut writer, fp).map_err(|source| ProjMedicError::Json {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        writer.flush().map_err(|source| ProjMedicError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    }
+    tmp.as_file()
+        .sync_all()
+        .map_err(|source| ProjMedicError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    tmp.persist(path).map_err(|err| ProjMedicError::Io {
         path: path.to_path_buf(),
-        source,
+        source: err.error,
     })?;
     Ok(())
 }

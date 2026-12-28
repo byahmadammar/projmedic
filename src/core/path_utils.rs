@@ -258,6 +258,174 @@ pub fn format_repaired_path(original_raw: &str, new_path: &Path) -> String {
     }
 }
 
+/// Redacts OS usernames (`C:\Users\<user>`, `/Users/<user>`, `/home/<user>`) and
+/// UNC server hostnames (`\\server\share`) from a path string for safe report sharing.
+pub fn redact_path_str(input: &str) -> String {
+    const REDACTED: &str = "<redacted>";
+    let mut working = input.to_owned();
+
+    // Mask UNC server name: `\\server\share\...` -> `\\<redacted>\share\...`
+    // (skip extended-length local prefixes `\\?\` and device prefixes `\\.\`).
+    if working.starts_with(r"\\")
+        && !working.starts_with(r"\\?\")
+        && !working.starts_with(r"\\.\")
+        && let Some(rest) = working.strip_prefix(r"\\")
+        && let Some(sep_idx) = rest.find(['\\', '/'])
+    {
+        let server = &rest[..sep_idx];
+        if !server.is_empty() && server != REDACTED {
+            working = format!(r"\\{REDACTED}{}", &rest[sep_idx..]);
+        }
+    }
+
+    let bytes = working.as_bytes();
+    let mut out = String::with_capacity(working.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Windows `<drive>:\Users\<name>` or `<drive>:/Users/<name>`
+        if i + 9 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
+            && working[i + 3..i + 8].eq_ignore_ascii_case("users")
+            && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
+        {
+            let prefix_end = i + 9;
+            let mut seg_end = prefix_end;
+            while seg_end < bytes.len() && !matches!(bytes[seg_end], b'\\' | b'/') {
+                seg_end += 1;
+            }
+            let seg = &working[prefix_end..seg_end];
+            if !seg.is_empty()
+                && !seg.eq_ignore_ascii_case("public")
+                && !seg.eq_ignore_ascii_case("default")
+                && seg != REDACTED
+            {
+                out.push_str(&working[i..prefix_end]);
+                out.push_str(REDACTED);
+                i = seg_end;
+                continue;
+            }
+        }
+
+        // macOS `/Users/<name>` and Linux `/home/<name>`
+        let prev_is_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if prev_is_boundary && bytes[i] == b'/' {
+            let mut matched = false;
+            for marker in ["/Users/", "/home/"] {
+                if working[i..].starts_with(marker) {
+                    let prefix_end = i + marker.len();
+                    let mut seg_end = prefix_end;
+                    while seg_end < bytes.len() && !matches!(bytes[seg_end], b'\\' | b'/') {
+                        seg_end += 1;
+                    }
+                    let seg = &working[prefix_end..seg_end];
+                    if !seg.is_empty() && !seg.eq_ignore_ascii_case("shared") && seg != REDACTED {
+                        out.push_str(marker);
+                        out.push_str(REDACTED);
+                        i = seg_end;
+                        matched = true;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+        }
+
+        let ch = working[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+
+    out
+}
+
+/// Returns a redacted copy of `path`.
+pub fn redact_path_buf(path: &Path) -> PathBuf {
+    PathBuf::from(redact_path_str(&path.to_string_lossy()))
+}
+
+/// Returns a path-redacted copy of a [`crate::core::model::CacheReport`].
+pub fn redact_cache_report(
+    report: &crate::core::model::CacheReport,
+) -> crate::core::model::CacheReport {
+    let mut out = report.clone();
+    for loc in &mut out.scanned_locations {
+        loc.path = redact_path_buf(&loc.path);
+    }
+    for entry in &mut out.largest_files {
+        entry.path = redact_path_buf(&entry.path);
+    }
+    out
+}
+
+/// Returns a path-redacted copy of an [`crate::core::model::AnalysisReport`] safe for sharing.
+pub fn redact_analysis_report(
+    report: &crate::core::model::AnalysisReport,
+) -> crate::core::model::AnalysisReport {
+    let mut out = report.clone();
+    out.project_path = redact_path_buf(&out.project_path);
+    out.search_dirs = out.search_dirs.iter().map(|p| redact_path_buf(p)).collect();
+
+    for item in out.media.iter_mut().chain(out.missing_media.iter_mut()) {
+        item.original_path = redact_path_str(&item.original_path);
+        if let crate::core::model::MediaStatus::Online { resolved_path, .. } = &mut item.status {
+            *resolved_path = redact_path_buf(resolved_path);
+        }
+        for sug in &mut item.suggestions {
+            sug.candidate_path = redact_path_buf(&sug.candidate_path);
+        }
+    }
+
+    for group in &mut out.duplicates {
+        group.key = redact_path_str(&group.key);
+        for entry in &mut group.entries {
+            entry.path = redact_path_str(&entry.path);
+        }
+    }
+
+    for unused in &mut out.unused_media {
+        unused.original_path = redact_path_str(&unused.original_path);
+    }
+
+    if let Some(ref cache) = out.cache {
+        out.cache = Some(redact_cache_report(cache));
+    }
+
+    out
+}
+
+/// Returns a path-redacted copy of a [`crate::core::model::RepairOutcome`].
+pub fn redact_repair_outcome(
+    outcome: &crate::core::model::RepairOutcome,
+) -> crate::core::model::RepairOutcome {
+    let mut out = outcome.clone();
+    out.source_path = redact_path_buf(&out.source_path);
+    out.output_path = redact_path_buf(&out.output_path);
+    if let Some(ref mut backup) = out.backup_path {
+        *backup = redact_path_buf(backup);
+    }
+    for action in &mut out.applied_actions {
+        action.original_path = redact_path_str(&action.original_path);
+        action.new_path = redact_path_buf(&action.new_path);
+    }
+    out
+}
+
+/// Returns a path-redacted copy of a [`crate::core::model::ProjectFingerprint`].
+pub fn redact_fingerprint(
+    fp: &crate::core::model::ProjectFingerprint,
+) -> crate::core::model::ProjectFingerprint {
+    let mut out = fp.clone();
+    for entry in &mut out.entries {
+        entry.original_path = redact_path_str(&entry.original_path);
+    }
+    out
+}
+
 /// Computes a clean relative path from `base_dir` to `target` when both are absolute.
 pub fn compute_relative_path(base_dir: &Path, target: &Path) -> Option<String> {
     let base_comps: Vec<Component<'_>> = base_dir.components().collect();
