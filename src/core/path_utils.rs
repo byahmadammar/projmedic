@@ -3,8 +3,12 @@ use std::path::{Component, Path, PathBuf};
 /// Strips Windows extended-length path prefixes (`\\?\` or `\\?\UNC\`).
 pub fn strip_windows_extended_prefix(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix(r"\\?\UNC\") {
-        return format!(r"\\{rest}");
+    if trimmed.starts_with(r"\\?\")
+        && trimmed
+            .get(4..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case(r"unc\"))
+    {
+        return format!(r"\\{}", trimmed.get(8..).unwrap_or_default());
     }
     if let Some(rest) = trimmed.strip_prefix(r"\\?\") {
         return rest.to_owned();
@@ -79,7 +83,7 @@ pub fn normalize_media_stem(stem_lower: &str) -> String {
 /// Normalizes a raw path string for cross-platform duplicate detection.
 ///
 /// Converts backslashes to forward slashes, strips `\\?\`, collapses redundant separators,
-/// and lowercases Windows drive letters (`C:` -> `c:`).
+/// and lowercases Windows drive/UNC paths (`C:\Media\Clip.mp4` -> `c:/media/clip.mp4`).
 pub fn normalize_path_key(raw: &str) -> String {
     let cleaned = strip_windows_extended_prefix(raw).replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
@@ -106,10 +110,13 @@ pub fn normalize_path_key(raw: &str) -> String {
         }
     }
 
+    let is_win_drive = parts.first().is_some_and(|part| is_windows_drive(part));
+    let fold_case = is_win_drive || is_unc;
+
     let mut normalized = Vec::with_capacity(parts.len());
     for (idx, part) in parts.into_iter().enumerate() {
-        if idx == 0 && is_windows_drive(part) {
-            normalized.push(part.to_ascii_lowercase());
+        if fold_case || (idx == 0 && is_windows_drive(part)) {
+            normalized.push(part.to_lowercase());
         } else {
             normalized.push(part.to_owned());
         }
@@ -131,12 +138,20 @@ pub fn is_windows_drive(seg: &str) -> bool {
     bytes.len() == 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
 }
 
-/// Counts how many trailing parent directory segments match (case-insensitively)
-/// between an original `.prproj` path and a candidate disk path.
+fn is_windows_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+/// Returns the matching trailing parent directory segment names (from innermost parent outward)
+/// between an original `.prproj` path and a candidate disk path using Unicode case folding.
 ///
-/// The filename itself is excluded so this strictly measures folder hierarchy similarity
-/// (e.g., `ShootDay1/CamA/A001.mp4` vs `/mnt/raid/ShootDay1/CamA/A001.mp4` returns `2`).
-pub fn matching_parent_segments(original_raw: &str, candidate: &Path) -> usize {
+/// The filename itself is excluded so this strictly captures folder hierarchy similarity
+/// (e.g., `ShootDay1/CamA/A001.mp4` vs `/mnt/raid/ShootDay1/CamA/A001.mp4` returns `["CamA", "ShootDay1"]`).
+pub fn matched_parent_segment_names(original_raw: &str, candidate: &Path) -> Vec<String> {
     let mut orig = split_cross_platform_segments(original_raw);
     let mut cand = split_cross_platform_segments(&candidate.to_string_lossy());
 
@@ -144,18 +159,27 @@ pub fn matching_parent_segments(original_raw: &str, candidate: &Path) -> usize {
     orig.pop();
     cand.pop();
 
-    let mut matched = 0usize;
+    let mut matched = Vec::new();
     while let (Some(a), Some(b)) = (orig.pop(), cand.pop()) {
         if is_windows_drive(&a) || is_windows_drive(&b) {
             break;
         }
-        if a.eq_ignore_ascii_case(&b) {
-            matched += 1;
+        if a.to_lowercase() == b.to_lowercase() {
+            matched.push(b);
         } else {
             break;
         }
     }
     matched
+}
+
+/// Counts how many trailing parent directory segments match (case-insensitively)
+/// between an original `.prproj` path and a candidate disk path.
+///
+/// The filename itself is excluded so this strictly measures folder hierarchy similarity
+/// (e.g., `ShootDay1/CamA/A001.mp4` vs `/mnt/raid/ShootDay1/CamA/A001.mp4` returns `2`).
+pub fn matching_parent_segments(original_raw: &str, candidate: &Path) -> usize {
+    matched_parent_segment_names(original_raw, candidate).len()
 }
 
 /// Checks if two file extensions belong to the same broad media family
@@ -243,19 +267,36 @@ pub fn resolve_existing_media_path(
 
 /// Formats a repaired filesystem path to match the original path style when appropriate.
 ///
-/// Always uses the real resolved filesystem path; preserves Windows extended prefix
-/// only if the original used `\\?\` AND the new path is a Windows drive path.
+/// Strips any Windows verbatim prefix (`\\?\` or `\\?\UNC\`) before formatting, and re-applies
+/// `\\?\` (or `\\?\UNC\` for UNC paths) only if the original path used `\\?\` or the Windows
+/// path reaches `MAX_PATH` (260 UTF-16 code units).
 pub fn format_repaired_path(original_raw: &str, new_path: &Path) -> String {
-    let raw = new_path.to_string_lossy().into_owned();
-    if original_raw.trim_start().starts_with(r"\\?\")
-        && raw.len() >= 3
-        && raw.as_bytes()[1] == b':'
-        && (raw.as_bytes()[2] == b'\\' || raw.as_bytes()[2] == b'/')
-    {
-        format!(r"\\?\{}", raw.replace('/', r"\"))
-    } else {
-        raw
+    format_repaired_path_inner(original_raw, new_path, cfg!(windows))
+}
+
+fn format_repaired_path_inner(
+    original_raw: &str,
+    new_path: &Path,
+    enforce_windows_max_path: bool,
+) -> String {
+    let raw = new_path.to_string_lossy();
+    let cleaned = strip_windows_extended_prefix(&raw);
+    let orig_used_extended = original_raw.trim_start().starts_with(r"\\?\");
+    let exceeds_win_max_path = enforce_windows_max_path && cleaned.encode_utf16().count() >= 260;
+
+    if orig_used_extended || exceeds_win_max_path {
+        if is_windows_drive_path(&cleaned) {
+            return format!(r"\\?\{}", cleaned.replace('/', r"\"));
+        }
+        if let Some(unc_rest) = cleaned.strip_prefix(r"\\")
+            && !unc_rest.is_empty()
+            && !cleaned.starts_with(r"\\.\")
+        {
+            return format!(r"\\?\UNC\{}", unc_rest.replace('/', r"\"));
+        }
     }
+
+    cleaned
 }
 
 /// Redacts OS usernames (`C:\Users\<user>`, `/Users/<user>`, `/home/<user>`) and
@@ -426,10 +467,97 @@ pub fn redact_fingerprint(
     out
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum WindowsRoot {
+    Drive(u8),
+    Unc(String, String),
+}
+
+fn normalize_windows_segments(rest: &str) -> Vec<String> {
+    let mut segs: Vec<String> = Vec::new();
+    for part in rest.split(['\\', '/']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            segs.pop();
+        } else {
+            segs.push(part.to_owned());
+        }
+    }
+    segs
+}
+
+fn parse_windows_absolute(cleaned: &str) -> Option<(WindowsRoot, Vec<String>)> {
+    if is_windows_drive_path(cleaned) {
+        let drive = cleaned.as_bytes()[0].to_ascii_uppercase();
+        let rest = cleaned.get(3..).unwrap_or_default();
+        return Some((WindowsRoot::Drive(drive), normalize_windows_segments(rest)));
+    }
+    if let Some(rest) = cleaned.strip_prefix(r"\\")
+        && !cleaned.starts_with(r"\\?\")
+        && !cleaned.starts_with(r"\\.\")
+    {
+        let mut parts = rest.split(['\\', '/']).filter(|s| !s.is_empty());
+        let server = parts.next()?.to_ascii_lowercase();
+        let share = parts.next()?.to_ascii_lowercase();
+        let mut segs: Vec<String> = Vec::new();
+        for part in parts {
+            if part == "." {
+                continue;
+            }
+            if part == ".." {
+                segs.pop();
+            } else {
+                segs.push(part.to_owned());
+            }
+        }
+        return Some((WindowsRoot::Unc(server, share), segs));
+    }
+    None
+}
+
 /// Computes a clean relative path from `base_dir` to `target` when both are absolute.
+///
+/// Strips Windows extended verbatim prefixes (`\\?\` / `\\?\UNC\`) from both inputs before
+/// comparing roots so verbatim and standard paths on the same drive/share compute accurately,
+/// while cross-drive or cross-share targets cleanly return `None`.
 pub fn compute_relative_path(base_dir: &Path, target: &Path) -> Option<String> {
-    let base_comps: Vec<Component<'_>> = base_dir.components().collect();
-    let target_comps: Vec<Component<'_>> = target.components().collect();
+    let base_clean_str = strip_windows_extended_prefix(&base_dir.to_string_lossy());
+    let target_clean_str = strip_windows_extended_prefix(&target.to_string_lossy());
+
+    let base_win = parse_windows_absolute(&base_clean_str);
+    let target_win = parse_windows_absolute(&target_clean_str);
+    if base_win.is_some() || target_win.is_some() {
+        let (base_root, base_segs) = base_win?;
+        let (target_root, target_segs) = target_win?;
+        if base_root != target_root {
+            return None;
+        }
+
+        let mut common = 0usize;
+        while common < base_segs.len()
+            && common < target_segs.len()
+            && base_segs[common].to_lowercase() == target_segs[common].to_lowercase()
+        {
+            common += 1;
+        }
+
+        let mut out_segs: Vec<&str> = vec![".."; base_segs.len() - common];
+        for seg in &target_segs[common..] {
+            out_segs.push(seg.as_str());
+        }
+
+        if out_segs.is_empty() {
+            return None;
+        }
+        return Some(out_segs.join(r"\"));
+    }
+
+    let base_clean = PathBuf::from(&base_clean_str);
+    let target_clean = PathBuf::from(&target_clean_str);
+    let base_comps: Vec<Component<'_>> = base_clean.components().collect();
+    let target_comps: Vec<Component<'_>> = target_clean.components().collect();
 
     if base_comps.is_empty() || target_comps.is_empty() {
         return None;
@@ -517,11 +645,24 @@ mod tests {
     fn normalizes_paths_consistently() {
         assert_eq!(
             normalize_path_key(r"\\?\C:\Projects\..\Projects\Media\Clip.mp4"),
-            "c:/Projects/Media/Clip.mp4"
+            "c:/projects/media/clip.mp4"
         );
         assert_eq!(
             normalize_path_key("c:/Projects/Media/Clip.mp4"),
-            "c:/Projects/Media/Clip.mp4"
+            "c:/projects/media/clip.mp4"
+        );
+        assert_eq!(
+            normalize_path_key(r"D:\Media\Clip.mp4"),
+            normalize_path_key(r"d:\media\CLIP.MP4")
+        );
+        assert_eq!(
+            normalize_path_key(r"\\?\UNC\NAS\Share\Clip.mp4"),
+            normalize_path_key(r"\\nas\share\clip.mp4")
+        );
+        // POSIX paths preserve segment casing.
+        assert_ne!(
+            normalize_path_key("/mnt/Media/Clip.mp4"),
+            normalize_path_key("/mnt/media/clip.mp4")
         );
     }
 
@@ -539,6 +680,13 @@ mod tests {
             Path::new("/mnt/backup/Client/ShootDay2/CamB/C0004.MP4"),
         );
         assert_eq!(m, 3);
+
+        // Unicode case folding on non-ASCII folder names.
+        let unicode_m = matching_parent_segments(
+            r"D:\Édition\Scène\clip.mp4",
+            Path::new("/mnt/raid/édition/scène/clip.mp4"),
+        );
+        assert_eq!(unicode_m, 2);
     }
 
     #[test]
@@ -553,5 +701,91 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(rel.as_deref(), Some(expected.as_str()));
+    }
+
+    #[test]
+    fn computes_relative_paths_across_windows_verbatim_and_unc_roots() {
+        // Verbatim vs standard on the same drive computes cleanly.
+        assert_eq!(
+            compute_relative_path(
+                Path::new(r"\\?\D:\Projects\Edit"),
+                Path::new(r"D:\Projects\Media\Clip.mp4"),
+            )
+            .as_deref(),
+            Some(r"..\Media\Clip.mp4")
+        );
+
+        // Cross-drive returns None so stale <RelativePath> can be cleared.
+        assert_eq!(
+            compute_relative_path(
+                Path::new(r"\\?\C:\Projects\Edit"),
+                Path::new(r"\\?\D:\Media\Clip.mp4"),
+            ),
+            None
+        );
+
+        // Verbatim UNC vs standard UNC on same server/share computes cleanly.
+        assert_eq!(
+            compute_relative_path(
+                Path::new(r"\\?\UNC\nas\Share\Proj\Edit"),
+                Path::new(r"\\NAS\share\Proj\Media\Clip.mp4"),
+            )
+            .as_deref(),
+            Some(r"..\Media\Clip.mp4")
+        );
+
+        // Different UNC shares cannot traverse via `..`.
+        assert_eq!(
+            compute_relative_path(
+                Path::new(r"\\?\UNC\nas\ShareA\Proj"),
+                Path::new(r"\\nas\ShareB\Media\Clip.mp4"),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn format_repaired_path_strips_windows_verbatim_prefixes_unless_requested_or_long() {
+        // Standard original + verbatim canonicalized Windows drive path -> strips `\\?\`.
+        assert_eq!(
+            format_repaired_path(r"D:\Old\Clip.mp4", Path::new(r"\\?\D:\Media\Clip.mp4")),
+            r"D:\Media\Clip.mp4"
+        );
+
+        // Standard original + verbatim canonicalized UNC path -> converts `\\?\UNC\` to `\\`.
+        assert_eq!(
+            format_repaired_path(
+                r"\\oldnas\share\Clip.mp4",
+                Path::new(r"\\?\UNC\nas\share\Clip.mp4"),
+            ),
+            r"\\nas\share\Clip.mp4"
+        );
+
+        // Verbatim original + verbatim drive path -> preserves `\\?\` without double-prefixing.
+        assert_eq!(
+            format_repaired_path(r"\\?\D:\Old\Clip.mp4", Path::new(r"\\?\D:\Media\Clip.mp4")),
+            r"\\?\D:\Media\Clip.mp4"
+        );
+
+        // Verbatim original + UNC path -> uses valid `\\?\UNC\` prefix.
+        assert_eq!(
+            format_repaired_path(
+                r"\\?\UNC\old\share\Clip.mp4",
+                Path::new(r"\\?\UNC\nas\share\Clip.mp4"),
+            ),
+            r"\\?\UNC\nas\share\Clip.mp4"
+        );
+
+        // Paths >= 260 UTF-16 code units on Windows re-apply `\\?\`.
+        let long_path = format!(r"D:\{}\Clip.mp4", "segment_".repeat(34));
+        assert!(long_path.encode_utf16().count() >= 260);
+        assert_eq!(
+            format_repaired_path_inner(r"D:\Old\Clip.mp4", Path::new(&long_path), true),
+            format!(r"\\?\{long_path}")
+        );
+        assert_eq!(
+            format_repaired_path_inner(r"D:\Old\Clip.mp4", Path::new(&long_path), false),
+            long_path
+        );
     }
 }

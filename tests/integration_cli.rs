@@ -45,7 +45,7 @@ fn cli_inspect_repair_cache_report_and_fingerprint_end_to_end() {
             actual_path: Some("/Volumes/MissingSSD/MissingScene.mov".into()),
             file_path: Some("/Volumes/MissingSSD/MissingScene.mov".into()),
             relative_path: None,
-            expected_size: None,
+            expected_size: Some(36_000),
             expected_partial_hash: None,
             is_synthetic: false,
             importer_id: None,
@@ -325,7 +325,29 @@ fn cli_dry_run_writes_no_files_and_report_or_fingerprint_refuses_source_overwrit
         assert_eq!(fs::read(&prproj).expect("read source"), orig_bytes);
     }
 
-    // 3. repair with relative output inside non-existent subdir updates <RelativePath>
+    // 3. Default repair (--min-confidence high) must NOT auto-relink unverified filename-only matches.
+    let high_dry = projmedic_cmd()
+        .current_dir(tmp.path())
+        .args([
+            "repair",
+            "project.prproj",
+            "--search-dir",
+            "media",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .expect("run high dry-run");
+    assert!(high_dry.status.success());
+    let high_json: serde_json::Value =
+        serde_json::from_slice(&high_dry.stdout).expect("high dry json");
+    assert_eq!(
+        high_json["applied_actions"].as_array().map(Vec::len),
+        Some(0),
+        "filename-only match without size/hash must not auto-relink at High"
+    );
+
+    // 4. Explicit --min-confidence medium with relative output inside non-existent subdir updates <RelativePath>.
     let rel_repair = projmedic_cmd()
         .current_dir(tmp.path())
         .args([
@@ -333,6 +355,8 @@ fn cli_dry_run_writes_no_files_and_report_or_fingerprint_refuses_source_overwrit
             "project.prproj",
             "--search-dir",
             "media",
+            "--min-confidence",
+            "medium",
             "--output",
             "out_sub/fixed.prproj",
         ])

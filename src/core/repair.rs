@@ -15,7 +15,9 @@ use crate::core::model::{
     AnalysisReport, MatchConfidence, PathFieldSpan, PremiereProject, RelinkAction, RepairOutcome,
     RepairPlan,
 };
-use crate::core::path_utils::{compute_relative_path, format_repaired_path};
+use crate::core::path_utils::{
+    compute_relative_path, format_repaired_path, strip_windows_extended_prefix,
+};
 use crate::core::prproj::load_project;
 
 #[derive(Debug, Clone)]
@@ -25,10 +27,18 @@ struct BytePatch {
     replacement: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum ExpectedRelativePath {
+    #[default]
+    Unchanged,
+    Exact(String),
+    Cleared,
+}
+
 #[derive(Debug, Clone, Default)]
 struct ExpectedItemPaths {
     absolute: Option<String>,
-    relative: Option<String>,
+    relative: ExpectedRelativePath,
 }
 
 /// Computes the default non-destructive repaired output path (`<stem>_repaired.prproj`).
@@ -137,12 +147,6 @@ pub fn execute_repair(project: &PremiereProject, plan: &RepairPlan) -> Result<Re
     ensure_not_same_file(&plan.source_path, &plan.backup_path)?;
     ensure_not_same_file(&plan.backup_path, &plan.output_path)?;
 
-    let media_by_id: HashMap<&str, &crate::core::model::MediaItem> = project
-        .media_items
-        .iter()
-        .map(|m| (m.object_id.as_str(), m))
-        .collect();
-
     let output_dir = plan.output_path.parent().map_or(Path::new("."), |p| {
         if p.as_os_str().is_empty() {
             Path::new(".")
@@ -152,44 +156,12 @@ pub fn execute_repair(project: &PremiereProject, plan: &RepairPlan) -> Result<Re
     });
     let abs_output_dir = resolve_path_for_comparison(output_dir);
 
-    let mut patches: Vec<BytePatch> = Vec::new();
-    let mut applied_actions: Vec<RelinkAction> = Vec::new();
-    let mut expected_paths_by_id: HashMap<String, ExpectedItemPaths> = HashMap::new();
-
-    for action in &plan.actions {
-        let Some(&media_item) = media_by_id.get(action.object_id.as_str()) else {
-            continue;
-        };
-
-        let abs_new_path = resolve_path_for_comparison(&action.new_path);
-        let formatted_path = format_repaired_path(&action.original_path, &abs_new_path);
-
-        let mut tags_patched_for_item = 0usize;
-        let mut expected = ExpectedItemPaths::default();
-
-        if let Some(ref span) = media_item.actual_path_span {
-            patches.push(make_span_patch(span, &formatted_path));
-            expected.absolute = Some(formatted_path.clone());
-            tags_patched_for_item += 1;
-        }
-        if let Some(ref span) = media_item.file_path_span {
-            patches.push(make_span_patch(span, &formatted_path));
-            expected.absolute = Some(formatted_path.clone());
-            tags_patched_for_item += 1;
-        }
-        if let Some(ref span) = media_item.relative_path_span
-            && let Some(rel) = compute_relative_path(&abs_output_dir, &abs_new_path)
-        {
-            patches.push(make_span_patch(span, &rel));
-            expected.relative = Some(rel);
-            tags_patched_for_item += 1;
-        }
-
-        if tags_patched_for_item > 0 {
-            expected_paths_by_id.insert(action.object_id.clone(), expected);
-            applied_actions.push(action.clone());
-        }
-    }
+    let (patches, applied_actions, expected_paths_by_id) = collect_repair_patches(
+        project,
+        &plan.actions,
+        &abs_output_dir,
+        resolve_path_for_comparison,
+    )?;
 
     let xml_tags_updated = patches.len();
     let patched_xml = apply_byte_patches(&project.raw_xml, patches)?;
@@ -242,6 +214,71 @@ pub fn execute_repair(project: &PremiereProject, plan: &RepairPlan) -> Result<Re
     })
 }
 
+#[allow(clippy::type_complexity)]
+fn collect_repair_patches(
+    project: &PremiereProject,
+    actions: &[RelinkAction],
+    abs_output_dir: &Path,
+    resolve_new_path: impl Fn(&Path) -> PathBuf,
+) -> Result<(
+    Vec<BytePatch>,
+    Vec<RelinkAction>,
+    HashMap<String, ExpectedItemPaths>,
+)> {
+    let media_by_id: HashMap<&str, &crate::core::model::MediaItem> = project
+        .media_items
+        .iter()
+        .map(|m| (m.object_id.as_str(), m))
+        .collect();
+
+    let mut patches: Vec<BytePatch> = Vec::new();
+    let mut applied_actions: Vec<RelinkAction> = Vec::new();
+    let mut expected_paths_by_id: HashMap<String, ExpectedItemPaths> = HashMap::new();
+
+    for action in actions {
+        let Some(&media_item) = media_by_id.get(action.object_id.as_str()) else {
+            continue;
+        };
+
+        let abs_new_path = resolve_new_path(&action.new_path);
+        let formatted_path = format_repaired_path(&action.original_path, &abs_new_path);
+
+        let mut tags_patched_for_item = 0usize;
+        let mut expected = ExpectedItemPaths::default();
+
+        if let Some(ref span) = media_item.actual_path_span {
+            patches.push(make_span_patch(&project.raw_xml, span, &formatted_path)?);
+            expected.absolute = Some(formatted_path.clone());
+            tags_patched_for_item += 1;
+        }
+        if let Some(ref span) = media_item.file_path_span {
+            patches.push(make_span_patch(&project.raw_xml, span, &formatted_path)?);
+            expected.absolute = Some(formatted_path.clone());
+            tags_patched_for_item += 1;
+        }
+        if let Some(ref span) = media_item.relative_path_span {
+            if let Some(rel) = compute_relative_path(abs_output_dir, &abs_new_path) {
+                patches.push(make_span_patch(&project.raw_xml, span, &rel)?);
+                expected.relative = ExpectedRelativePath::Exact(rel);
+                tags_patched_for_item += 1;
+            } else if tags_patched_for_item > 0 && media_item.relative_path.is_some() {
+                // Cross-drive or incomparable root: clear stale `<RelativePath>` instead of
+                // leaving a pre-repair relative path that could resolve to the wrong file.
+                patches.push(make_span_patch(&project.raw_xml, span, "")?);
+                expected.relative = ExpectedRelativePath::Cleared;
+                tags_patched_for_item += 1;
+            }
+        }
+
+        if tags_patched_for_item > 0 {
+            expected_paths_by_id.insert(action.object_id.clone(), expected);
+            applied_actions.push(action.clone());
+        }
+    }
+
+    Ok((patches, applied_actions, expected_paths_by_id))
+}
+
 fn verify_repaired_project(
     staged_path: &Path,
     reported_output_path: &Path,
@@ -252,7 +289,14 @@ fn verify_repaired_project(
             output_path: reported_output_path.to_path_buf(),
             details: format!("re-parse failed: {e}"),
         })?;
+    verify_reparsed_project(&reparsed, reported_output_path, expected_paths_by_id)
+}
 
+fn verify_reparsed_project(
+    reparsed: &PremiereProject,
+    reported_output_path: &Path,
+    expected_paths_by_id: &HashMap<String, ExpectedItemPaths>,
+) -> Result<()> {
     let reparsed_by_id: HashMap<&str, &crate::core::model::MediaItem> = reparsed
         .media_items
         .iter()
@@ -278,33 +322,87 @@ fn verify_repaired_project(
                 });
             }
         }
-        if let Some(ref expected_rel) = expected.relative
-            && item.relative_path.as_deref() != Some(expected_rel.as_str())
-        {
-            return Err(ProjMedicError::RepairVerificationFailed {
-                output_path: reported_output_path.to_path_buf(),
-                details: format!(
-                    "Media ObjectID={object_id} relative path did not match expected '{expected_rel}'"
-                ),
-            });
+        match &expected.relative {
+            ExpectedRelativePath::Unchanged => {}
+            ExpectedRelativePath::Exact(expected_rel) => {
+                if item.relative_path.as_deref() != Some(expected_rel.as_str()) {
+                    return Err(ProjMedicError::RepairVerificationFailed {
+                        output_path: reported_output_path.to_path_buf(),
+                        details: format!(
+                            "Media ObjectID={object_id} relative path did not match expected '{expected_rel}'"
+                        ),
+                    });
+                }
+            }
+            ExpectedRelativePath::Cleared => {
+                if item.relative_path.is_some() {
+                    return Err(ProjMedicError::RepairVerificationFailed {
+                        output_path: reported_output_path.to_path_buf(),
+                        details: format!(
+                            "Media ObjectID={object_id} stale relative path was not cleared"
+                        ),
+                    });
+                }
+            }
         }
     }
 
     Ok(())
 }
 
-fn make_span_patch(span: &PathFieldSpan, new_value: &str) -> BytePatch {
+const fn is_illegal_xml_1_0_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x00..=0x08 | 0x0B | 0x0C | 0x0E..=0x1F | 0xFFFE | 0xFFFF
+    )
+}
+
+fn validate_xml_text_value(value: &str) -> Result<()> {
+    if let Some(bad) = value.chars().find(|&ch| is_illegal_xml_1_0_char(ch)) {
+        return Err(ProjMedicError::PatchConflict {
+            details: format!(
+                "replacement path contains illegal XML 1.0 control character U+{:04X}",
+                bad as u32
+            ),
+        });
+    }
+    Ok(())
+}
+
+fn make_span_patch(raw_xml: &str, span: &PathFieldSpan, new_value: &str) -> Result<BytePatch> {
+    validate_xml_text_value(new_value)?;
     let escaped = escape(new_value);
     let replacement = if span.is_empty_element {
-        format!("<{}>{escaped}</{}>", span.tag_name, span.tag_name)
+        let raw_empty =
+            raw_xml
+                .get(span.start..span.end)
+                .ok_or_else(|| ProjMedicError::PatchConflict {
+                    details: format!(
+                        "empty-element span {}..{} out of bounds for XML of length {}",
+                        span.start,
+                        span.end,
+                        raw_xml.len()
+                    ),
+                })?;
+        let opening = raw_empty
+            .trim_end()
+            .strip_suffix("/>")
+            .map(str::trim_end)
+            .ok_or_else(|| ProjMedicError::PatchConflict {
+                details: format!(
+                    "empty-element span {}..{} for <{}> does not end with '/>'",
+                    span.start, span.end, span.tag_name
+                ),
+            })?;
+        format!("{opening}>{escaped}</{}>", span.tag_name)
     } else {
         escaped.into_owned()
     };
-    BytePatch {
+    Ok(BytePatch {
         start: span.start,
         end: span.end,
         replacement,
-    }
+    })
 }
 
 fn apply_byte_patches(raw_xml: &str, mut patches: Vec<BytePatch>) -> Result<String> {
@@ -537,16 +635,240 @@ fn resolve_path_for_comparison(path: &Path) -> PathBuf {
     resolved
 }
 
-/// Ensures `target` does not resolve to the same filesystem path as `source`.
+fn paths_refer_to_same_target(a: &Path, b: &Path, case_insensitive: bool) -> bool {
+    if a == b {
+        return true;
+    }
+    let a_str = strip_windows_extended_prefix(&a.to_string_lossy());
+    let b_str = strip_windows_extended_prefix(&b.to_string_lossy());
+    if case_insensitive {
+        a_str.to_lowercase() == b_str.to_lowercase()
+    } else {
+        a_str == b_str
+    }
+}
+
+/// Ensures `target` does not resolve to the same filesystem path as `source`, comparing
+/// case-insensitively on Windows and macOS so case-differing non-existent paths cannot collide.
 pub fn ensure_not_same_file(source: &Path, target: &Path) -> Result<()> {
+    ensure_not_same_file_with_case(source, target, cfg!(any(windows, target_os = "macos")))
+}
+
+fn ensure_not_same_file_with_case(
+    source: &Path,
+    target: &Path,
+    case_insensitive: bool,
+) -> Result<()> {
     let src_canon = resolve_path_for_comparison(source);
     let tgt_canon = resolve_path_for_comparison(target);
 
-    if src_canon == tgt_canon {
+    if paths_refer_to_same_target(&src_canon, &tgt_canon, case_insensitive) {
         return Err(ProjMedicError::UnsafeOutputPath {
             source_path: source.to_path_buf(),
             output_path: target.to_path_buf(),
         });
     }
     Ok(())
+}
+
+/// Atomically writes UTF-8 text to `path` via a synced temp file in the destination directory.
+pub fn write_atomic_text_file(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).map_err(|source| ProjMedicError::Io {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    let parent_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut tmp = NamedTempFile::new_in(parent_dir).map_err(|source| ProjMedicError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    tmp.write_all(content.as_bytes())
+        .map_err(|source| ProjMedicError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    tmp.flush().map_err(|source| ProjMedicError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|source| ProjMedicError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    tmp.persist(path).map_err(|err| ProjMedicError::Io {
+        path: path.to_path_buf(),
+        source: err.error,
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
+            ProjMedicError::Io {
+                path: path.to_path_buf(),
+                source,
+            }
+        })?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::prproj::parse_project_xml;
+    use tempfile::TempDir;
+
+    #[test]
+    fn cross_drive_repair_clears_stale_relative_path_and_strips_verbatim_prefix() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Media ObjectID="1" ObjectUID="u-1">
+    <Title>CrossDriveClip</Title>
+    <ActualMediaFilePath>C:\OldShoot\Clip.mp4</ActualMediaFilePath>
+    <FilePath>C:\OldShoot\Clip.mp4</FilePath>
+    <RelativePath>..\OldShoot\Clip.mp4</RelativePath>
+  </Media>
+</PremiereData>"#;
+
+        let proj = parse_project_xml(
+            Path::new("edit.prproj"),
+            xml.to_owned(),
+            false,
+            xml.len() as u64,
+        )
+        .expect("parse xml");
+        let actions = vec![RelinkAction {
+            object_id: "1".to_owned(),
+            original_path: r"C:\OldShoot\Clip.mp4".to_owned(),
+            new_path: PathBuf::from(r"\\?\D:\NewMedia\Clip.mp4"),
+            confidence: MatchConfidence::Exact,
+            reasons: Vec::new(),
+        }];
+
+        let (patches, applied, expected) = collect_repair_patches(
+            &proj,
+            &actions,
+            Path::new(r"\\?\C:\Projects\Edit"),
+            Path::to_path_buf,
+        )
+        .expect("collect patches");
+        assert_eq!(applied.len(), 1);
+        assert_eq!(patches.len(), 3);
+        assert_eq!(expected["1"].relative, ExpectedRelativePath::Cleared);
+
+        let patched_xml = apply_byte_patches(&proj.raw_xml, patches).expect("apply patches");
+        assert!(
+            patched_xml
+                .contains(r"<ActualMediaFilePath>D:\NewMedia\Clip.mp4</ActualMediaFilePath>")
+        );
+        assert!(patched_xml.contains(r"<FilePath>D:\NewMedia\Clip.mp4</FilePath>"));
+        assert!(patched_xml.contains("<RelativePath></RelativePath>"));
+        assert!(!patched_xml.contains(r"\\?\"));
+        assert!(!patched_xml.contains(r"..\OldShoot\Clip.mp4"));
+
+        let reparsed = parse_project_xml(Path::new("repaired.prproj"), patched_xml, false, 0)
+            .expect("reparse");
+        verify_reparsed_project(&reparsed, Path::new("repaired.prproj"), &expected)
+            .expect("verify reparsed");
+        assert_eq!(reparsed.media_items[0].relative_path, None);
+    }
+
+    #[test]
+    fn expanding_self_closing_tag_preserves_xml_attributes() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Media ObjectID="1" ObjectUID="u-1">
+    <Title>AttrClip</Title>
+    <FilePath Encoding="UTF-8" Version="1" />
+    <RelativePath Mode="Rel"/>
+  </Media>
+</PremiereData>"#;
+
+        let proj = parse_project_xml(
+            Path::new("edit.prproj"),
+            xml.to_owned(),
+            false,
+            xml.len() as u64,
+        )
+        .expect("parse");
+        let actions = vec![RelinkAction {
+            object_id: "1".to_owned(),
+            original_path: String::new(),
+            new_path: PathBuf::from("/work/media/R&D.mp4"),
+            confidence: MatchConfidence::Exact,
+            reasons: Vec::new(),
+        }];
+
+        let (patches, _, expected) =
+            collect_repair_patches(&proj, &actions, Path::new("/work/edit"), Path::to_path_buf)
+                .expect("collect patches");
+        let patched_xml = apply_byte_patches(&proj.raw_xml, patches).expect("apply");
+        assert!(
+            patched_xml.contains(
+                r#"<FilePath Encoding="UTF-8" Version="1">/work/media/R&amp;D.mp4</FilePath>"#
+            ),
+            "expected attributes preserved on <FilePath>, got:\n{patched_xml}"
+        );
+        assert!(
+            patched_xml.contains(r#"<RelativePath Mode="Rel">"#)
+                && patched_xml.contains("</RelativePath>"),
+            "expected attributes preserved on <RelativePath>, got:\n{patched_xml}"
+        );
+
+        let reparsed =
+            parse_project_xml(Path::new("out.prproj"), patched_xml, false, 0).expect("reparse");
+        verify_reparsed_project(&reparsed, Path::new("out.prproj"), &expected).expect("verify");
+    }
+
+    #[test]
+    fn rejects_illegal_xml_1_0_control_characters_in_replacement_path() {
+        let span = PathFieldSpan {
+            start: 10,
+            end: 15,
+            is_empty_element: false,
+            tag_name: "FilePath".to_owned(),
+        };
+        let raw = "<FilePath>hello</FilePath>";
+        for bad in [
+            '\x00', '\x07', '\x08', '\x0B', '\x0C', '\x0E', '\x1B', '\x1F',
+        ] {
+            let value = format!("/media/clip{bad}.mp4");
+            let err = make_span_patch(raw, &span, &value)
+                .expect_err("must reject illegal XML 1.0 control character");
+            assert!(matches!(err, ProjMedicError::PatchConflict { .. }));
+        }
+        // Legal XML 1.0 whitespace characters remain allowed.
+        assert!(make_span_patch(raw, &span, "/media/clip\tname.mp4").is_ok());
+    }
+
+    #[test]
+    fn ensure_not_same_file_detects_case_differing_nonexistent_collisions_on_ci_fs() {
+        let tmp = TempDir::new().expect("tempdir");
+        let backup = tmp.path().join("Project.backup-20261228-120000.prproj");
+        let output_diff_case = tmp.path().join("project.BACKUP-20261228-120000.PRPROJ");
+
+        // On case-insensitive filesystems (Windows/macOS), case-differing non-existent paths collide.
+        let err = ensure_not_same_file_with_case(&backup, &output_diff_case, true)
+            .expect_err("must reject case-differing collision when case_insensitive=true");
+        assert!(matches!(err, ProjMedicError::UnsafeOutputPath { .. }));
+
+        // On case-sensitive filesystems (Linux), distinct-case paths are distinct.
+        assert!(ensure_not_same_file_with_case(&backup, &output_diff_case, false).is_ok());
+
+        // Verbatim prefix difference is also detected as the same target.
+        assert!(paths_refer_to_same_target(
+            Path::new(r"\\?\D:\Projects\Edit.prproj"),
+            Path::new(r"d:\projects\edit.prproj"),
+            true,
+        ));
+    }
 }
