@@ -1,6 +1,6 @@
 [package]
 name = "projmedic"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Fast offline Adobe Premiere Pro (.prproj) inspector, smart relinker, cache analyzer, and safe non-destructive repair tool with CLI and Arabic RTL egui GUI"
