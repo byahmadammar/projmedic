@@ -1,11 +1,13 @@
 use std::fmt::Write as _;
 
 use crate::core::model::{AnalysisReport, Language, RepairOutcome};
+use crate::core::sanitize::sanitize_display_text;
 use crate::report::i18n::{
     Labels, cache_category_label, confidence_label, duplicate_kind_label, fmt_bytes, join_reasons,
 };
 
-/// Renders a structured GitHub-Flavored Markdown diagnostics report in English or Arabic.
+/// Renders a structured, injection-hardened GitHub-Flavored Markdown diagnostics report
+/// in English or Arabic.
 pub fn render_markdown(
     report: &AnalysisReport,
     repair: Option<&RepairOutcome>,
@@ -17,9 +19,9 @@ pub fn render_markdown(
     let _ = writeln!(out, "# {}\n", l.report_title);
     let _ = writeln!(
         out,
-        "- **{}**: `{}`",
+        "- **{}**: {}",
         l.project_file,
-        escape_code(&report.project_path.display().to_string())
+        format_inline_code(&report.project_path.display().to_string())
     );
     let _ = writeln!(
         out,
@@ -28,7 +30,7 @@ pub fn render_markdown(
         report.generated_at.format("%Y-%m-%d %H:%M:%S UTC")
     );
     if let Some(ref ver) = report.premiere_version {
-        let _ = writeln!(out, "- **{}**: {}", l.premiere_version, ver);
+        let _ = writeln!(out, "- **{}**: {}", l.premiere_version, escape_cell(ver));
     }
     let storage_label = if report.was_gzipped {
         l.gzipped_xml
@@ -51,8 +53,8 @@ pub fn render_markdown(
 
     // Executive Summary
     let _ = writeln!(out, "## {}\n", l.summary_heading);
-    let _ = writeln!(out, "| Metric | Value |");
-    let _ = writeln!(out, "| --- | --- |");
+    let _ = writeln!(out, "| {} | {} |", l.col_metric, l.col_value);
+    let _ = writeln!(out, "| --- | ---: |");
     let _ = writeln!(
         out,
         "| {} | {} |",
@@ -140,10 +142,7 @@ pub fn render_markdown(
             };
             let (sugg_path, conf_str, reasons_str) = match item.best_suggestion() {
                 Some(best) => (
-                    format!(
-                        "`{}`",
-                        escape_code(&best.candidate_path.display().to_string())
-                    ),
+                    format_table_code(&best.candidate_path.display().to_string()),
                     format!(
                         "{} ({}%)",
                         confidence_label(best.confidence, lang),
@@ -155,9 +154,9 @@ pub fn render_markdown(
             };
             let _ = writeln!(
                 out,
-                "| {} | `{}` | {} | {} | {} | {} |",
+                "| {} | {} | {} | {} | {} | {} |",
                 escape_cell(&item.file_name),
-                escape_code(&item.original_path),
+                format_table_code(&item.original_path),
                 seqs,
                 sugg_path,
                 conf_str,
@@ -177,12 +176,12 @@ pub fn render_markdown(
             "| {} | {} | {} | {} |",
             l.col_type, l.col_files, l.col_reclaimable, l.col_original_path
         );
-        let _ = writeln!(out, "| --- | --- | --- | --- |");
+        let _ = writeln!(out, "| --- | ---: | ---: | --- |");
         for group in &report.duplicates {
             let paths = group
                 .entries
                 .iter()
-                .map(|e| format!("`{}`", escape_code(&e.path)))
+                .map(|e| format_table_code(&e.path))
                 .collect::<Vec<_>>()
                 .join("<br>");
             let _ = writeln!(
@@ -207,7 +206,7 @@ pub fn render_markdown(
             "| {} | {} | {} | {} | {} |",
             l.col_media, l.col_bin, l.col_status, l.col_size, l.col_original_path
         );
-        let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
+        let _ = writeln!(out, "| --- | --- | --- | ---: | --- |");
         for u in &report.unused_media {
             let bin = if u.bin_paths.is_empty() {
                 "-".to_owned()
@@ -224,12 +223,12 @@ pub fn render_markdown(
                 .map_or_else(|| "-".to_owned(), |b| fmt_bytes(b, lang));
             let _ = writeln!(
                 out,
-                "| {} | {} | {} | {} | `{}` |",
+                "| {} | {} | {} | {} | {} |",
                 escape_cell(&u.file_name),
                 bin,
                 status,
                 size,
-                escape_code(&u.original_path)
+                format_table_code(&u.original_path)
             );
         }
         out.push('\n');
@@ -264,7 +263,7 @@ pub fn render_markdown(
                 "| {} | {} | {} |",
                 l.col_category, l.col_files, l.col_size
             );
-            let _ = writeln!(out, "| --- | --- | --- |");
+            let _ = writeln!(out, "| --- | ---: | ---: |");
             for cat in &cache.categories {
                 let _ = writeln!(
                     out,
@@ -282,21 +281,41 @@ pub fn render_markdown(
                 "| {} | {} | {} | {} |",
                 l.col_location, l.col_files, l.col_size, l.col_original_path
             );
-            let _ = writeln!(out, "| --- | --- | --- | --- |");
+            let _ = writeln!(out, "| --- | ---: | ---: | --- |");
             for loc in &cache.scanned_locations {
                 if !loc.exists && loc.file_count == 0 {
                     continue;
                 }
                 let _ = writeln!(
                     out,
-                    "| {} | {} | {} | `{}` |",
+                    "| {} | {} | {} | {} |",
                     escape_cell(&loc.label),
                     loc.file_count,
                     fmt_bytes(loc.total_bytes, lang),
-                    escape_code(&loc.path.display().to_string())
+                    format_table_code(&loc.path.display().to_string())
                 );
             }
             out.push('\n');
+
+            if !cache.largest_files.is_empty() {
+                let _ = writeln!(out, "### {}\n", l.cache_largest_files);
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} |",
+                    l.col_category, l.col_size, l.col_file
+                );
+                let _ = writeln!(out, "| --- | ---: | --- |");
+                for f in &cache.largest_files {
+                    let _ = writeln!(
+                        out,
+                        "| {} | {} | {} |",
+                        cache_category_label(f.category, lang),
+                        fmt_bytes(f.size_bytes, lang),
+                        format_table_code(&f.path.display().to_string())
+                    );
+                }
+                out.push('\n');
+            }
         }
     }
 
@@ -307,19 +326,23 @@ pub fn render_markdown(
             let _ = writeln!(out, "> **{}**\n", l.repair_dry_run_badge);
         }
         if let Some(ref bpath) = outcome.backup_path {
+            let hash_display = outcome
+                .backup_blake3
+                .as_deref()
+                .map_or_else(|| "-".to_owned(), format_inline_code);
             let _ = writeln!(
                 out,
-                "- **{}**: `{}` (BLAKE3: `{}`)",
+                "- **{}**: {} (BLAKE3: {})",
                 l.repair_backup_path,
-                escape_code(&bpath.display().to_string()),
-                outcome.backup_blake3.as_deref().unwrap_or("-")
+                format_inline_code(&bpath.display().to_string()),
+                hash_display
             );
         }
         let _ = writeln!(
             out,
-            "- **{}**: `{}`",
+            "- **{}**: {}",
             l.repair_output_path,
-            escape_code(&outcome.output_path.display().to_string())
+            format_inline_code(&outcome.output_path.display().to_string())
         );
         let _ = writeln!(
             out,
@@ -342,9 +365,9 @@ pub fn render_markdown(
             for act in &outcome.applied_actions {
                 let _ = writeln!(
                     out,
-                    "| `{}` | `{}` | {} |",
-                    escape_code(&act.original_path),
-                    escape_code(&act.new_path.display().to_string()),
+                    "| {} | {} | {} |",
+                    format_table_code(&act.original_path),
+                    format_table_code(&act.new_path.display().to_string()),
                     confidence_label(act.confidence, lang)
                 );
             }
@@ -355,10 +378,48 @@ pub fn render_markdown(
     out
 }
 
-fn escape_cell(raw: &str) -> String {
-    raw.replace('|', r"\|").replace('\n', " ")
+/// Sanitizes and escapes untrusted text for safe placement in Markdown prose or GFM table cells,
+/// neutralizing `BiDi` Trojan-Source overrides, ANSI escapes, control chars, raw HTML tags,
+/// Markdown link/image syntax, backtick code spans, and table pipe breaks.
+pub fn escape_cell(raw: &str) -> String {
+    let sanitized = sanitize_display_text(raw);
+    let mut out = String::with_capacity(sanitized.len() + 8);
+    for ch in sanitized.chars() {
+        match ch {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '|' => out.push_str(r"\|"),
+            '[' => out.push_str(r"\["),
+            ']' => out.push_str(r"\]"),
+            '`' => out.push_str(r"\`"),
+            _ => out.push(ch),
+        }
+    }
+    if out.trim().is_empty() {
+        "-".to_owned()
+    } else {
+        out
+    }
 }
 
-fn escape_code(raw: &str) -> String {
-    raw.replace('|', r"\|").replace('`', "'").replace('\n', " ")
+/// Escapes untrusted text for a Markdown inline code span outside a GFM table.
+fn format_inline_code(raw: &str) -> String {
+    let sanitized = sanitize_display_text(raw).replace('`', "'");
+    if sanitized.trim().is_empty() {
+        "-".to_owned()
+    } else {
+        format!("`{sanitized}`")
+    }
+}
+
+/// Escapes untrusted text for a Markdown inline code span inside a GFM table cell.
+fn format_table_code(raw: &str) -> String {
+    let sanitized = sanitize_display_text(raw)
+        .replace('`', "'")
+        .replace('|', r"\|");
+    if sanitized.trim().is_empty() {
+        "-".to_owned()
+    } else {
+        format!("`{sanitized}`")
+    }
 }

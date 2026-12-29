@@ -14,6 +14,7 @@ use crate::core::repair::{
     actions_from_report, build_repair_plan, ensure_not_same_file, execute_repair,
     write_atomic_text_file,
 };
+use crate::core::sanitize::sanitize_display_path;
 use crate::report::html::render_html;
 use crate::report::markdown::render_markdown;
 
@@ -94,6 +95,18 @@ impl From<LangArg> for Language {
             LangArg::En => Self::En,
             LangArg::Ar => Self::Ar,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum ThemeArg {
+    Light,
+    Dark,
+}
+
+impl ThemeArg {
+    pub const fn is_dark(self) -> bool {
+        matches!(self, Self::Dark)
     }
 }
 
@@ -312,6 +325,10 @@ pub struct GuiArgs {
     /// Initial UI language (en or ar)
     #[arg(long, value_enum, default_value_t = LangArg::En)]
     pub lang: LangArg,
+
+    /// Initial UI theme (light or dark)
+    #[arg(long, value_enum, default_value_t = ThemeArg::Light)]
+    pub theme: ThemeArg,
 }
 
 /// Runs the parsed CLI command and returns a clean `anyhow::Result`.
@@ -359,7 +376,7 @@ fn cmd_inspect(args: InspectArgs) -> Result<()> {
     if let Some(out_path) = args.output {
         ensure_not_same_file(&args.project, &out_path)?;
         write_text_file(&out_path, &rendered)?;
-        println!("Report written to {}", out_path.display());
+        println!("Report written to {}", sanitize_display_path(&out_path));
     } else {
         print!("{rendered}");
         if !rendered.ends_with('\n') {
@@ -504,7 +521,7 @@ fn cmd_report(args: ReportArgs) -> Result<()> {
     };
 
     write_text_file(&args.output, &content)?;
-    println!("Report saved to {}", args.output.display());
+    println!("Report saved to {}", sanitize_display_path(&args.output));
     Ok(())
 }
 
@@ -533,7 +550,7 @@ fn cmd_fingerprint(args: FingerprintArgs) -> Result<()> {
     println!(
         "Saved fingerprint with {} online media entries to {}",
         fp.entries.len(),
-        out_path.display()
+        sanitize_display_path(&out_path)
     );
     Ok(())
 }
@@ -545,6 +562,7 @@ fn cmd_gui(args: GuiArgs) -> Result<()> {
         initial_project: args.project,
         initial_search_dirs: args.search_dirs,
         initial_language: lang,
+        initial_dark_mode: args.theme.is_dark(),
     })
 }
 
@@ -555,5 +573,5 @@ fn cmd_gui(_args: GuiArgs) -> Result<()> {
 
 fn write_text_file(path: &Path, content: &str) -> Result<()> {
     write_atomic_text_file(path, content)
-        .with_context(|| format!("Failed to write file {}", path.display()))
+        .with_context(|| format!("Failed to write file {}", sanitize_display_path(path)))
 }

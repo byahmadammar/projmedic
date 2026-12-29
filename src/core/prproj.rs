@@ -48,6 +48,8 @@ enum TextFieldTarget {
 
 /// Upper safety ceiling on decompressed `.prproj` XML size (512 MiB) to guard against gzip bombs.
 const MAX_PRPROJ_XML_BYTES: usize = 512 * 1024 * 1024;
+/// Upper safety ceiling on XML element nesting depth to guard against pathological nesting bombs.
+const MAX_XML_DEPTH: usize = 2048;
 
 /// Loads and parses an Adobe Premiere Pro `.prproj` file (either gzipped or plain UTF-8 XML).
 pub fn load_project(path: &Path) -> Result<PremiereProject> {
@@ -180,6 +182,15 @@ pub fn parse_project_xml(
         match event {
             Event::Start(ref e) => {
                 depth += 1;
+                if depth > MAX_XML_DEPTH {
+                    return Err(ProjMedicError::XmlParse {
+                        path: source_path.to_path_buf(),
+                        position: reader.buffer_position(),
+                        message: format!(
+                            "XML nesting depth exceeds safety limit ({MAX_XML_DEPTH})"
+                        ),
+                    });
+                }
                 let tag_name = e.name().as_ref().to_owned();
 
                 if tag_name == "PremiereData" {

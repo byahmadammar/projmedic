@@ -7,4 +7,5 @@ pub mod path_utils;
 pub mod prproj;
 pub mod relink;
 pub mod repair;
+pub mod sanitize;
 pub mod scanner;
