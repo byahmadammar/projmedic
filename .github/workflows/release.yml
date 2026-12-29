@@ -61,20 +61,36 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
-            VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if python3 -c 'import tomllib' >/dev/null 2>&1; then
+            PY=python3
+          elif python -c 'import tomllib' >/dev/null 2>&1; then
+            PY=python
+          else
+            echo "Python 3.11+ with tomllib not found on PATH" >&2
+            exit 1
           fi
+
+          PKG_VERSION="$("$PY" -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            if [ "$VERSION" != "$PKG_VERSION" ]; then
+              echo "Tag version ($VERSION) does not match Cargo.toml package version ($PKG_VERSION)" >&2
+              exit 1
+            fi
+          elif [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            VERSION="$PKG_VERSION"
+          fi
+
           STAGE="dist/projmedic-v${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE"
           for b in ${{ matrix.bins }}; do
             cp "target/${{ matrix.target }}/release/$b" "$STAGE/"
           done
-          cp README.md SECURITY.md "$STAGE/"
+          cp LICENSE LICENSE-MIT LICENSE-APACHE README.md SECURITY.md "$STAGE/"
 
           if [ "${{ matrix.archive_ext }}" = "zip" ]; then
             ARCHIVE="dist/projmedic-v${VERSION}-${{ matrix.target }}.zip"
-            python3 -c '
+            "$PY" -c '
           import os, sys, zipfile
           stage, out = sys.argv[1], sys.argv[2]
           base = os.path.dirname(stage)
@@ -82,14 +98,15 @@ jobs:
               for root, _, files in os.walk(stage):
                   for f in sorted(files):
                       full = os.path.join(root, f)
-                      zf.write(full, os.path.relpath(full, base))
+                      arcname = os.path.relpath(full, base).replace(os.sep, "/")
+                      zf.write(full, arcname)
           ' "$STAGE" "$ARCHIVE"
           else
             ARCHIVE="dist/projmedic-v${VERSION}-${{ matrix.target }}.tar.gz"
             tar -C dist -czf "$ARCHIVE" "$(basename "$STAGE")"
           fi
 
-          python3 -c '
+          "$PY" -c '
           import hashlib, os, sys
           path = sys.argv[1]
           h = hashlib.sha256(open(path, "rb").read()).hexdigest()
@@ -98,8 +115,8 @@ jobs:
           ' "$ARCHIVE"
 
           if [ "${{ matrix.target }}" = "x86_64-pc-windows-msvc" ]; then
-            cargo metadata --format-version 1 > dist/cargo-metadata.json
-            python3 -c '
+            cargo metadata --format-version 1 --locked > dist/cargo-metadata.json
+            "$PY" -c '
           import datetime, json, sys
           meta = json.load(open("dist/cargo-metadata.json", "r", encoding="utf-8"))
           components = []

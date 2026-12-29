@@ -6,7 +6,7 @@ ProjMedic is an offline Adobe Premiere Pro (`.prproj`) inspector, smart relinker
 
 | Version | Security Support |
 | --- | --- |
-| `1.0.x` (`main`) | Supported |
+| `1.1.x` (`main`) | Supported |
 | Older snapshots | Unsupported — upgrade to the latest release or build from `main` |
 
 ## Security Boundaries & Safe Defaults
@@ -16,8 +16,9 @@ ProjMedic is an offline Adobe Premiere Pro (`.prproj`) inspector, smart relinker
   - `projmedic repair` refuses to overwrite the original `.prproj` file (`ProjMedicError::UnsafeOutputPath`), stages and verifies the repaired copy before persist, writes a verified timestamped backup, and emits changes to a separate output file (`<stem>_repaired.prproj`).
   - Automatic relinking defaults to `--min-confidence high`, and `--dry-run` previews planned changes with zero disk writes.
 - **Untrusted Project & Report Safety:**
-  - Handles malformed/corrupt gzip and non-Premiere XML inputs cleanly without panicking, and defends against cyclic sequence references.
-  - All HTML reports escape untrusted clip names, XML values, and filesystem paths against XSS (verified in `tests/integration_core.rs`).
+  - Enforces a 512 MiB decompressed XML size ceiling (`MAX_PRPROJ_XML_BYTES`) and a `MAX_XML_DEPTH = 2048` element nesting ceiling to guard against gzip and XML nesting bombs, handles corrupt inputs cleanly without panicking, and defends against cyclic sequence references.
+  - Centralized display sanitization (`src/core/sanitize.rs`) strips Unicode BiDi Trojan-Source overrides/isolates, 7-bit/8-bit ANSI/OSC/VT100 escape sequences, and C0/C1/NUL controls from CLI, GUI, HTML, and Markdown presentation without altering real filesystem `PathBuf` values.
+  - HTML reports are strictly Zero-JS, embed a strict Content-Security-Policy (`default-src 'none'; style-src 'unsafe-inline'; img-src data:;`), and escape all untrusted clip names, XML values, and filesystem paths against XSS (verified in `tests/integration_core.rs` and `tests/security_and_ui.rs`).
 - **Minimal Attack Surface Option:** Headless/CI environments can compile strictly without GUI dependencies via `cargo build --no-default-features`.
 
 ## Reporting a Vulnerability
@@ -42,8 +43,8 @@ Every tagged GitHub Release ships per-archive `.sha256` sidecars, a consolidated
 
 Windows (PowerShell):
 ```powershell
-$expected = (Get-Content .\projmedic-v1.0.0-x86_64-pc-windows-msvc.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
-$actual = (Get-FileHash .\projmedic-v1.0.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLowerInvariant()
+$expected = (Get-Content .\projmedic-v1.1.0-x86_64-pc-windows-msvc.zip.sha256).Split(' ')[0].Trim().ToLowerInvariant()
+$actual = (Get-FileHash .\projmedic-v1.1.0-x86_64-pc-windows-msvc.zip -Algorithm SHA256).Hash.ToLowerInvariant()
 if ($actual -ne $expected) { throw "SHA-256 mismatch: $actual != $expected" }
 Write-Host "SHA-256 verified: $actual"
 ```
@@ -56,7 +57,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ### 2. Verify SLSA Build Provenance (`gh`)
 
 ```bash
-gh attestation verify projmedic-v1.0.0-x86_64-pc-windows-msvc.zip --repo byahmadammar/projmedic
+gh attestation verify projmedic-v1.1.0-x86_64-pc-windows-msvc.zip --repo byahmadammar/projmedic
 ```
 
 ### 3. Inspect Dependency Inventory (SBOM)
