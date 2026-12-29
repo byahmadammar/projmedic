@@ -9,6 +9,7 @@ use crate::core::hash::save_fingerprint;
 use crate::core::model::{AnalysisReport, PremiereProject, RelinkAction, RepairOutcome};
 use crate::core::prproj::load_project;
 use crate::core::repair::{build_repair_plan, ensure_not_same_file, execute_repair};
+use crate::core::sanitize::sanitize_multiline_text;
 
 /// Background task requests dispatched by the GUI thread.
 pub enum WorkerRequest {
@@ -90,7 +91,7 @@ impl BackgroundWorker {
                                 let report = analyze_project(&proj, &options)?;
                                 Ok((Arc::new(proj), Arc::new(report)))
                             })
-                            .map_err(|e| e.to_string());
+                            .map_err(|e| sanitize_multiline_text(&e.to_string()));
                         WorkerResponse::Analyzed { request_id, result }
                     }
                     WorkerRequest::Repair {
@@ -109,7 +110,7 @@ impl BackgroundWorker {
                             dry_run,
                         )
                         .and_then(|plan| execute_repair(&project, &plan))
-                        .map_err(|e| e.to_string());
+                        .map_err(|e| sanitize_multiline_text(&e.to_string()));
                         WorkerResponse::Repaired { request_id, result }
                     }
                     WorkerRequest::SaveFingerprint {
@@ -158,12 +159,13 @@ pub(crate) fn save_fingerprint_guarded(
     project: &PremiereProject,
     output_path: &std::path::Path,
 ) -> Result<(PathBuf, usize), String> {
-    ensure_not_same_file(&project.source_path, output_path).map_err(|e| e.to_string())?;
+    ensure_not_same_file(&project.source_path, output_path)
+        .map_err(|e| sanitize_multiline_text(&e.to_string()))?;
     let fp = build_project_fingerprint(project);
     let count = fp.entries.len();
     save_fingerprint(output_path, &fp)
         .map(|()| (output_path.to_path_buf(), count))
-        .map_err(|e| e.to_string())
+        .map_err(|e| sanitize_multiline_text(&e.to_string()))
 }
 
 #[cfg(test)]

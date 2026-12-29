@@ -329,7 +329,7 @@ pub fn redact_path_str(input: &str) -> String {
             && bytes[i].is_ascii_alphabetic()
             && bytes[i + 1] == b':'
             && (bytes[i + 2] == b'\\' || bytes[i + 2] == b'/')
-            && working[i + 3..i + 8].eq_ignore_ascii_case("users")
+            && bytes[i + 3..i + 8].eq_ignore_ascii_case(b"users")
             && (bytes[i + 8] == b'\\' || bytes[i + 8] == b'/')
         {
             let prefix_end = i + 9;
@@ -337,13 +337,14 @@ pub fn redact_path_str(input: &str) -> String {
             while seg_end < bytes.len() && !matches!(bytes[seg_end], b'\\' | b'/') {
                 seg_end += 1;
             }
-            let seg = &working[prefix_end..seg_end];
-            if !seg.is_empty()
+            if let (Some(prefix), Some(seg)) =
+                (working.get(i..prefix_end), working.get(prefix_end..seg_end))
+                && !seg.is_empty()
                 && !seg.eq_ignore_ascii_case("public")
                 && !seg.eq_ignore_ascii_case("default")
                 && seg != REDACTED
             {
-                out.push_str(&working[i..prefix_end]);
+                out.push_str(prefix);
                 out.push_str(REDACTED);
                 i = seg_end;
                 continue;
@@ -355,14 +356,17 @@ pub fn redact_path_str(input: &str) -> String {
         if prev_is_boundary && bytes[i] == b'/' {
             let mut matched = false;
             for marker in ["/Users/", "/home/"] {
-                if working[i..].starts_with(marker) {
+                if bytes[i..].starts_with(marker.as_bytes()) {
                     let prefix_end = i + marker.len();
                     let mut seg_end = prefix_end;
                     while seg_end < bytes.len() && !matches!(bytes[seg_end], b'\\' | b'/') {
                         seg_end += 1;
                     }
-                    let seg = &working[prefix_end..seg_end];
-                    if !seg.is_empty() && !seg.eq_ignore_ascii_case("shared") && seg != REDACTED {
+                    if let Some(seg) = working.get(prefix_end..seg_end)
+                        && !seg.is_empty()
+                        && !seg.eq_ignore_ascii_case("shared")
+                        && seg != REDACTED
+                    {
                         out.push_str(marker);
                         out.push_str(REDACTED);
                         i = seg_end;
@@ -376,9 +380,12 @@ pub fn redact_path_str(input: &str) -> String {
             }
         }
 
-        let ch = working[i..].chars().next().unwrap_or('\0');
-        out.push(ch);
-        i += ch.len_utf8();
+        if let Some(ch) = working.get(i..).and_then(|s| s.chars().next()) {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
     }
 
     out

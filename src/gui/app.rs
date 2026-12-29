@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use egui::{Color32, ProgressBar, ScrollArea, TextEdit, Ui};
+use egui::{FontFamily, FontId, ProgressBar, ScrollArea, Stroke, TextEdit, Ui, vec2};
 
 use crate::core::analyzer::AnalyzeOptions;
 use crate::core::model::{
@@ -10,8 +10,11 @@ use crate::core::model::{
     RepairOutcome,
 };
 use crate::core::repair::{default_output_path, ensure_not_same_file, write_atomic_text_file};
+use crate::core::sanitize::{
+    sanitize_display_path, sanitize_display_text, sanitize_multiline_text,
+};
 use crate::gui::rtl;
-use crate::gui::theme::{Palette, apply_theme, card_frame};
+use crate::gui::theme::{Palette, apply_theme, banner_frame, card_frame, subtle_frame};
 use crate::gui::worker::{BackgroundWorker, WorkerRequest, WorkerResponse};
 use crate::report::html::render_html;
 use crate::report::i18n::{
@@ -25,10 +28,11 @@ pub struct GuiLaunchConfig {
     pub initial_project: Option<PathBuf>,
     pub initial_search_dirs: Vec<PathBuf>,
     pub initial_language: Language,
+    pub initial_dark_mode: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ActiveTab {
+pub(crate) enum ActiveTab {
     Dashboard,
     Missing,
     Duplicates,
@@ -73,18 +77,24 @@ pub struct ProjMedicApp {
     custom_backup_dir: String,
 
     filter_query: String,
+    duplicates_filter: String,
+    unused_filter: String,
     latest_analyze_id: u64,
     busy: Option<(u64, BusyKind)>,
-    status_message: Option<(String, bool)>, // (message, is_error)
+    status_message: Option<(String, bool)>, // (sanitized message, is_error)
     worker: BackgroundWorker,
 }
 
 impl ProjMedicApp {
     pub fn new(cc: &eframe::CreationContext<'_>, config: GuiLaunchConfig) -> Self {
-        let dark_mode = true;
-        apply_theme(&cc.egui_ctx, dark_mode);
+        Self::new_with_ctx(&cc.egui_ctx, config)
+    }
 
-        let worker = BackgroundWorker::spawn(cc.egui_ctx.clone());
+    pub(crate) fn new_with_ctx(ctx: &egui::Context, config: GuiLaunchConfig) -> Self {
+        let dark_mode = config.initial_dark_mode;
+        apply_theme(ctx, dark_mode);
+
+        let worker = BackgroundWorker::spawn(ctx.clone());
         let mut app = Self {
             language: config.initial_language,
             dark_mode,
@@ -103,6 +113,8 @@ impl ProjMedicApp {
             custom_output_path: String::new(),
             custom_backup_dir: String::new(),
             filter_query: String::new(),
+            duplicates_filter: String::new(),
+            unused_filter: String::new(),
             latest_analyze_id: 0,
             busy: None,
             status_message: None,
@@ -115,6 +127,23 @@ impl ProjMedicApp {
         }
 
         app
+    }
+
+    fn open_project(&mut self, path: PathBuf) {
+        let changed = self.project_path.as_ref() != Some(&path);
+        self.custom_output_path = default_output_path(&path).display().to_string();
+        self.project_path = Some(path);
+        if changed {
+            self.last_repair = None;
+            self.selected_relinks.clear();
+            self.chosen_suggestion_idx.clear();
+            self.manual_overrides.clear();
+            self.filter_query.clear();
+            self.duplicates_filter.clear();
+            self.unused_filter.clear();
+            self.active_tab = ActiveTab::Dashboard;
+        }
+        self.trigger_analyze();
     }
 
     fn trigger_analyze(&mut self) {
@@ -145,15 +174,13 @@ impl ProjMedicApp {
         let Some(project) = self.project.as_ref().map(Arc::clone) else {
             return;
         };
+        if !dry_run && self.is_output_path_unsafe() {
+            let l = Labels::for_lang(self.language);
+            self.status_message = Some((l.overwrite_guard_warning.to_owned(), true));
+            return;
+        }
         let actions = self.collect_selected_actions();
-        let output_path = {
-            let trimmed = self.custom_output_path.trim();
-            if trimmed.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(trimmed))
-            }
-        };
+        let output_path = self.parsed_custom_output_path();
         let backup_dir = {
             let trimmed = self.custom_backup_dir.trim();
             if trimmed.is_empty() {
@@ -174,6 +201,39 @@ impl ProjMedicApp {
             backup_dir,
             dry_run,
         });
+    }
+
+    fn parsed_custom_output_path(&self) -> Option<PathBuf> {
+        let trimmed = self.custom_output_path.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    }
+
+    /// Returns `true` when the configured output path resolves to the loaded source `.prproj`.
+    pub(crate) fn is_output_path_unsafe(&self) -> bool {
+        let Some(ref proj) = self.project else {
+            return false;
+        };
+        let candidate = self
+            .parsed_custom_output_path()
+            .unwrap_or_else(|| default_output_path(&proj.source_path));
+        ensure_not_same_file(&proj.source_path, &candidate).is_err()
+    }
+
+    pub(crate) fn clear_manual_override(&mut self, object_id: &str) {
+        self.manual_overrides.remove(object_id);
+        let has_suggestions = self.report.as_ref().is_some_and(|r| {
+            r.missing_media
+                .iter()
+                .find(|m| m.object_id == object_id)
+                .is_some_and(|m| !m.suggestions.is_empty())
+        });
+        if !has_suggestions {
+            self.selected_relinks.remove(object_id);
+        }
     }
 
     fn collect_selected_actions(&self) -> Vec<RelinkAction> {
@@ -241,7 +301,7 @@ impl ProjMedicApp {
         }
     }
 
-    fn apply_worker_response(&mut self, resp: WorkerResponse) {
+    pub(crate) fn apply_worker_response(&mut self, resp: WorkerResponse) {
         let resp_id = resp.request_id();
         if self.busy.as_ref().is_some_and(|(id, _)| *id == resp_id) {
             self.busy = None;
@@ -254,6 +314,13 @@ impl ProjMedicApp {
                 }
                 match result {
                     Ok((proj, report)) => {
+                        let same_source = self
+                            .project
+                            .as_ref()
+                            .is_some_and(|prev| prev.source_path == proj.source_path);
+                        if !same_source {
+                            self.last_repair = None;
+                        }
                         self.custom_output_path =
                             default_output_path(&proj.source_path).display().to_string();
                         self.project = Some(proj);
@@ -270,7 +337,7 @@ impl ProjMedicApp {
                         ));
                     }
                     Err(err) => {
-                        self.status_message = Some((err, true));
+                        self.status_message = Some((sanitize_multiline_text(&err), true));
                     }
                 }
             }
@@ -278,6 +345,7 @@ impl ProjMedicApp {
                 result: Ok(outcome),
                 ..
             } => {
+                let safe_out = sanitize_display_path(&outcome.output_path);
                 let msg = if outcome.dry_run {
                     match self.language {
                         Language::En => format!(
@@ -293,14 +361,10 @@ impl ProjMedicApp {
                     }
                 } else {
                     match self.language {
-                        Language::En => format!(
-                            "Safe repaired copy written and verified: {}",
-                            outcome.output_path.display()
-                        ),
-                        Language::Ar => format!(
-                            "تم حفظ النسخة المُصلحة والتحقق منها بنجاح: {}",
-                            outcome.output_path.display()
-                        ),
+                        Language::En => format!("Repaired copy written and verified: {safe_out}"),
+                        Language::Ar => {
+                            format!("تم حفظ النسخة المُصلحة والتحقق منها بنجاح: {safe_out}")
+                        }
                     }
                 };
                 self.last_repair = Some(outcome);
@@ -310,13 +374,10 @@ impl ProjMedicApp {
                 result: Ok((path, count)),
                 ..
             } => {
+                let safe_path = sanitize_display_path(&path);
                 let msg = match self.language {
-                    Language::En => {
-                        format!("Saved {count} media fingerprints to {}", path.display())
-                    }
-                    Language::Ar => {
-                        format!("تم حفظ {count} بصمة وسائط في {}", path.display())
-                    }
+                    Language::En => format!("Saved {count} media fingerprints to {safe_path}"),
+                    Language::Ar => format!("تم حفظ {count} بصمة وسائط في {safe_path}"),
                 };
                 self.status_message = Some((msg, false));
             }
@@ -326,7 +387,7 @@ impl ProjMedicApp {
             | WorkerResponse::FingerprintSaved {
                 result: Err(err), ..
             } => {
-                self.status_message = Some((err, true));
+                self.status_message = Some((sanitize_multiline_text(&err), true));
             }
         }
     }
@@ -336,25 +397,38 @@ impl ProjMedicApp {
         if dropped.is_empty() {
             return;
         }
-        let mut should_reanalyze = false;
+        let mut new_project: Option<PathBuf> = None;
+        let mut added_dir = false;
+        let mut ignored_any = false;
+
         for file in dropped {
             let path = file.path().to_path_buf();
+            if path.as_os_str().is_empty() {
+                continue;
+            }
             if path.is_dir() {
                 if !self.search_dirs.contains(&path) {
                     self.search_dirs.push(path);
-                    should_reanalyze = true;
+                    added_dir = true;
                 }
             } else if path
                 .extension()
                 .and_then(|e| e.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("prproj") || e.eq_ignore_ascii_case("xml"))
             {
-                self.project_path = Some(path);
-                should_reanalyze = true;
+                new_project = Some(path);
+            } else {
+                ignored_any = true;
             }
         }
-        if should_reanalyze && self.project_path.is_some() {
+
+        if let Some(proj) = new_project {
+            self.open_project(proj);
+        } else if added_dir && self.project_path.is_some() {
             self.trigger_analyze();
+        } else if ignored_any && !added_dir {
+            let l = Labels::for_lang(self.language);
+            self.status_message = Some((l.drop_unsupported_notice.to_owned(), true));
         }
     }
 
@@ -373,7 +447,12 @@ impl ProjMedicApp {
             .and_then(|p| p.file_stem())
             .map_or_else(
                 || format!("projmedic_report.{ext}"),
-                |s| format!("{}_report.{ext}", s.to_string_lossy()),
+                |s| {
+                    format!(
+                        "{}_report.{ext}",
+                        sanitize_display_text(&s.to_string_lossy())
+                    )
+                },
             );
 
         if let Some(path) = rfd::FileDialog::new()
@@ -391,14 +470,15 @@ impl ProjMedicApp {
             );
             match res {
                 Ok(()) => {
+                    let safe_path = sanitize_display_path(&path);
                     let msg = match self.language {
-                        Language::En => format!("Exported report to {}", path.display()),
-                        Language::Ar => format!("تم تصدير التقرير إلى {}", path.display()),
+                        Language::En => format!("Exported report to {safe_path}"),
+                        Language::Ar => format!("تم تصدير التقرير إلى {safe_path}"),
                     };
                     self.status_message = Some((msg, false));
                 }
                 Err(err) => {
-                    self.status_message = Some((err, true));
+                    self.status_message = Some((sanitize_multiline_text(&err), true));
                 }
             }
         }
@@ -412,19 +492,30 @@ impl ProjMedicApp {
             .frame(
                 egui::Frame::new()
                     .fill(palette.bg_card)
-                    .inner_margin(egui::Margin::symmetric(14, 10)),
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(ui, |ui| {
-                ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
-                    rtl::colored(ui, l.app_title, rtl_mode, 20.0, palette.accent);
-                    ui.add_space(6.0);
-                    rtl::muted(ui, l.app_subtitle, rtl_mode);
+                rtl::row(ui, rtl_mode, |ui| {
+                    rtl::colored_inline(ui, l.app_title, rtl_mode, 17.5, palette.accent);
+
+                    if let Some(ref p) = self.project_path {
+                        ui.add_space(6.0);
+                        rtl::colored_inline(ui, "|", false, 14.0, palette.border_strong);
+                        ui.add_space(6.0);
+                        let file_name = p.file_name().map_or_else(
+                            || sanitize_display_path(p),
+                            |n| sanitize_display_text(&n.to_string_lossy()),
+                        );
+                        rtl::path_label_truncated(ui, &file_name, 34, palette.ink)
+                            .on_hover_text(sanitize_display_path(p));
+                    }
 
                     ui.with_layout(rtl::row_layout(!rtl_mode), |ui| {
-                        // Instant Language Toggle (EN <-> العربية RTL)
+                        // Instant Language Toggle (EN <-> العربية)
                         let lang_btn_label = match self.language {
-                            Language::En => "العربية (RTL)",
-                            Language::Ar => "English (LTR)",
+                            Language::En => "العربية",
+                            Language::Ar => "English",
                         };
                         if rtl::button(ui, lang_btn_label, !rtl_mode).clicked() {
                             self.language = match self.language {
@@ -433,7 +524,7 @@ impl ProjMedicApp {
                             };
                         }
 
-                        // Dark / Light Theme Toggle
+                        // True Light / Dark Theme Toggle
                         let theme_lbl = if self.dark_mode {
                             l.light_theme
                         } else {
@@ -446,30 +537,36 @@ impl ProjMedicApp {
 
                         // Analyze Button
                         let can_analyze = self.project_path.is_some() && self.busy.is_none();
-                        if ui
-                            .add_enabled(
-                                can_analyze,
-                                egui::Button::new(rtl::bidi_layout_job(
-                                    l.btn_analyze,
-                                    rtl_mode,
-                                    egui::TextStyle::Button.resolve(ui.style()),
-                                    Color32::WHITE,
-                                ))
-                                .fill(palette.accent),
-                            )
-                            .clicked()
+                        if rtl::filled_button(
+                            ui,
+                            can_analyze,
+                            l.btn_analyze,
+                            rtl_mode,
+                            palette.accent_button,
+                            palette.on_accent,
+                        )
+                        .clicked()
                         {
                             self.trigger_analyze();
                         }
 
                         // Open .prproj Button
-                        if rtl::button(ui, l.btn_open_project, rtl_mode).clicked()
+                        if ui
+                            .add_enabled(
+                                self.busy.is_none(),
+                                egui::Button::new(rtl::bidi_layout_job(
+                                    l.btn_open_project,
+                                    rtl_mode,
+                                    egui::TextStyle::Button.resolve(ui.style()),
+                                    palette.ink,
+                                )),
+                            )
+                            .clicked()
                             && let Some(path) = rfd::FileDialog::new()
                                 .add_filter("Premiere Pro Project", &["prproj", "xml"])
                                 .pick_file()
                         {
-                            self.project_path = Some(path);
-                            self.trigger_analyze();
+                            self.open_project(path);
                         }
                     });
                 });
@@ -485,9 +582,16 @@ impl ProjMedicApp {
         };
 
         panel
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_card)
+                    .stroke(Stroke::new(1.0, palette.border))
+                    .inner_margin(egui::Margin::same(12)),
+            )
             .resizable(true)
-            .default_size(270.0)
-            .min_size(230.0)
+            .default_size(264.0)
+            .min_size(228.0)
+            .max_size(340.0)
             .show(ui, |ui| {
                 ScrollArea::vertical().show(ui, |ui| {
                     ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
@@ -499,56 +603,53 @@ impl ProjMedicApp {
 
     fn render_sidebar_contents(&mut self, ui: &mut Ui, palette: Palette, rtl_mode: bool) {
         let l = Labels::for_lang(self.language);
+        let has_report = self.report.is_some();
+        let is_idle = self.busy.is_none();
 
-        let missing_cnt = self.report.as_ref().map_or(0, |r| r.summary.offline_media);
-        let dup_cnt = self
-            .report
-            .as_ref()
-            .map_or(0, |r| r.summary.duplicate_groups);
-        let unused_cnt = self.report.as_ref().map_or(0, |r| r.summary.unused_media);
+        let missing_cnt = self.report.as_ref().map(|r| r.summary.offline_media);
+        let dup_cnt = self.report.as_ref().map(|r| r.summary.duplicate_groups);
+        let unused_cnt = self.report.as_ref().map(|r| r.summary.unused_media);
 
-        let nav_items: [(ActiveTab, String); 6] = [
-            (ActiveTab::Dashboard, l.nav_dashboard.to_owned()),
-            (
-                ActiveTab::Missing,
-                if missing_cnt > 0 {
-                    format!("{} ({missing_cnt})", l.nav_missing)
-                } else {
-                    l.nav_missing.to_owned()
-                },
-            ),
-            (
-                ActiveTab::Duplicates,
-                if dup_cnt > 0 {
-                    format!("{} ({dup_cnt})", l.nav_duplicates)
-                } else {
-                    l.nav_duplicates.to_owned()
-                },
-            ),
-            (
-                ActiveTab::Unused,
-                if unused_cnt > 0 {
-                    format!("{} ({unused_cnt})", l.nav_unused)
-                } else {
-                    l.nav_unused.to_owned()
-                },
-            ),
-            (ActiveTab::Cache, l.nav_cache.to_owned()),
-            (ActiveTab::Repair, l.nav_repair.to_owned()),
+        rtl::colored(ui, l.nav_section_views, rtl_mode, 11.0, palette.muted);
+        ui.add_space(2.0);
+
+        let nav_items: [(ActiveTab, &str, Option<usize>, bool); 6] = [
+            (ActiveTab::Dashboard, l.nav_dashboard, None, true),
+            (ActiveTab::Missing, l.nav_missing, missing_cnt, has_report),
+            (ActiveTab::Duplicates, l.nav_duplicates, dup_cnt, has_report),
+            (ActiveTab::Unused, l.nav_unused, unused_cnt, has_report),
+            (ActiveTab::Cache, l.nav_cache, None, has_report),
+            (ActiveTab::Repair, l.nav_repair, None, has_report),
         ];
 
-        for (tab, label_text) in nav_items {
+        for (tab, label_text, count, enabled) in nav_items {
             let selected = self.active_tab == tab;
-            if rtl::selectable_label(ui, selected, &label_text, rtl_mode).clicked() {
+            let resp = rtl::nav_item(ui, selected, enabled, label_text, count, rtl_mode, palette);
+            if resp.clicked() {
                 self.active_tab = tab;
+            } else if !enabled {
+                resp.on_disabled_hover_text(l.tab_requires_project);
             }
         }
 
+        ui.add_space(8.0);
         ui.separator();
+        ui.add_space(6.0);
 
         // Search Directories
         rtl::strong(ui, l.search_dirs_label, rtl_mode);
-        if rtl::button(ui, l.btn_add_search_dir, rtl_mode).clicked()
+        ui.add_space(2.0);
+        if ui
+            .add_enabled(
+                is_idle,
+                egui::Button::new(rtl::bidi_layout_job(
+                    l.btn_add_search_dir,
+                    rtl_mode,
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    palette.ink,
+                )),
+            )
+            .clicked()
             && let Some(dir) = rfd::FileDialog::new().pick_folder()
             && !self.search_dirs.contains(&dir)
         {
@@ -560,11 +661,14 @@ impl ProjMedicApp {
 
         let mut remove_search_idx = None;
         for (idx, dir) in self.search_dirs.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.small_button("×").clicked() {
+            rtl::row(ui, rtl_mode, |ui| {
+                if ui
+                    .add_enabled(is_idle, egui::Button::new("×").small())
+                    .clicked()
+                {
                     remove_search_idx = Some(idx);
                 }
-                rtl::path_label(ui, &dir.display().to_string(), palette.path);
+                rtl::path_label_truncated(ui, &dir.display().to_string(), 26, palette.path);
             });
         }
         if let Some(idx) = remove_search_idx {
@@ -576,12 +680,34 @@ impl ProjMedicApp {
 
         ui.add_space(8.0);
         ui.separator();
+        ui.add_space(6.0);
 
         // Cache Directories
         rtl::strong(ui, l.cache_dirs_label, rtl_mode);
-        ui.checkbox(&mut self.include_os_cache, "");
-        rtl::muted(ui, l.include_os_cache, rtl_mode);
-        if rtl::button(ui, l.btn_add_cache_dir, rtl_mode).clicked()
+        ui.add_space(2.0);
+        if rtl::checkbox(
+            ui,
+            &mut self.include_os_cache,
+            l.include_os_cache,
+            rtl_mode,
+            palette.muted,
+        ) && self.project_path.is_some()
+            && is_idle
+        {
+            self.trigger_analyze();
+        }
+        ui.add_space(2.0);
+        if ui
+            .add_enabled(
+                is_idle,
+                egui::Button::new(rtl::bidi_layout_job(
+                    l.btn_add_cache_dir,
+                    rtl_mode,
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    palette.ink,
+                )),
+            )
+            .clicked()
             && let Some(dir) = rfd::FileDialog::new().pick_folder()
             && !self.cache_dirs.contains(&dir)
         {
@@ -592,11 +718,14 @@ impl ProjMedicApp {
         }
         let mut remove_cache_idx = None;
         for (idx, dir) in self.cache_dirs.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.small_button("×").clicked() {
+            rtl::row(ui, rtl_mode, |ui| {
+                if ui
+                    .add_enabled(is_idle, egui::Button::new("×").small())
+                    .clicked()
+                {
                     remove_cache_idx = Some(idx);
                 }
-                rtl::path_label(ui, &dir.display().to_string(), palette.muted);
+                rtl::path_label_truncated(ui, &dir.display().to_string(), 26, palette.muted);
             });
         }
         if let Some(idx) = remove_cache_idx {
@@ -608,9 +737,22 @@ impl ProjMedicApp {
 
         ui.add_space(8.0);
         ui.separator();
+        ui.add_space(6.0);
 
         // Fingerprint Controls
-        if rtl::button(ui, l.btn_load_fingerprint, rtl_mode).clicked()
+        rtl::colored(ui, l.nav_section_fingerprint, rtl_mode, 11.0, palette.muted);
+        ui.add_space(2.0);
+        if ui
+            .add_enabled(
+                is_idle,
+                egui::Button::new(rtl::bidi_layout_job(
+                    l.btn_load_fingerprint,
+                    rtl_mode,
+                    egui::TextStyle::Button.resolve(ui.style()),
+                    palette.ink,
+                )),
+            )
+            .clicked()
             && let Some(fp) = rfd::FileDialog::new()
                 .add_filter("ProjMedic Fingerprint", &["json"])
                 .pick_file()
@@ -622,11 +764,14 @@ impl ProjMedicApp {
         }
         let mut remove_fingerprint = false;
         if let Some(ref fp) = self.fingerprint_path {
-            ui.horizontal(|ui| {
-                if ui.small_button("×").clicked() {
+            rtl::row(ui, rtl_mode, |ui| {
+                if ui
+                    .add_enabled(is_idle, egui::Button::new("×").small())
+                    .clicked()
+                {
                     remove_fingerprint = true;
                 }
-                rtl::path_label(ui, &fp.display().to_string(), palette.ok);
+                rtl::path_label_truncated(ui, &fp.display().to_string(), 26, palette.ok);
             });
         }
         if remove_fingerprint {
@@ -637,14 +782,24 @@ impl ProjMedicApp {
         }
 
         if let Some(proj) = self.project.as_ref().map(Arc::clone)
-            && rtl::button(ui, l.btn_save_fingerprint, rtl_mode).clicked()
+            && ui
+                .add_enabled(
+                    is_idle,
+                    egui::Button::new(rtl::bidi_layout_job(
+                        l.btn_save_fingerprint,
+                        rtl_mode,
+                        egui::TextStyle::Button.resolve(ui.style()),
+                        palette.ink,
+                    )),
+                )
+                .clicked()
             && let Some(save_path) = rfd::FileDialog::new()
                 .set_file_name("project.projmedic.json")
                 .add_filter("JSON", &["json"])
                 .save_file()
         {
             if let Err(err) = ensure_not_same_file(&proj.source_path, &save_path) {
-                self.status_message = Some((err.to_string(), true));
+                self.status_message = Some((sanitize_multiline_text(&err.to_string()), true));
             } else {
                 let request_id = self.worker.next_request_id();
                 self.busy = Some((request_id, BusyKind::Fingerprinting));
@@ -661,61 +816,121 @@ impl ProjMedicApp {
     fn render_central(&mut self, ui: &mut Ui, palette: Palette) {
         let rtl_mode = self.language.is_rtl();
         let l = Labels::for_lang(self.language);
+        let hovering_files = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            // Busy or Status banner
-            if let Some((_, ref busy)) = self.busy {
-                let text = match busy {
-                    BusyKind::Analyzing | BusyKind::Fingerprinting => l.busy_analyzing,
-                    BusyKind::Repairing => l.busy_repairing,
-                };
-                card_frame(palette).show(ui, |ui| {
-                    ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
-                        ui.spinner();
-                        rtl::strong(ui, text, rtl_mode);
-                    });
-                });
-                ui.add_space(8.0);
-            } else if let Some((ref msg, is_err)) = self.status_message {
-                let color = if is_err { palette.err } else { palette.ok };
-                card_frame(palette).show(ui, |ui| {
-                    ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
-                        rtl::colored(ui, msg, rtl_mode, 13.5, color);
-                    });
-                });
-                ui.add_space(8.0);
-            }
-
-            if self.report.is_none() {
-                ui.centered_and_justified(|ui| {
-                    card_frame(palette).show(ui, |ui| {
-                        ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
-                            rtl::heading(ui, l.app_title, rtl_mode);
-                            ui.add_space(6.0);
-                            rtl::label(ui, l.drop_hint, rtl_mode);
-                            ui.add_space(12.0);
-                            if rtl::button(ui, l.btn_open_project, rtl_mode).clicked()
-                                && let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Premiere Pro Project", &["prproj", "xml"])
-                                    .pick_file()
-                            {
-                                self.project_path = Some(path);
-                                self.trigger_analyze();
-                            }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(palette.bg_canvas)
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ui, |ui| {
+                // Drag-and-drop hover cue
+                if hovering_files {
+                    banner_frame(palette.accent_tint, palette.accent).show(ui, |ui| {
+                        rtl::row(ui, rtl_mode, |ui| {
+                            rtl::colored_inline(
+                                ui,
+                                l.drop_zone_active,
+                                rtl_mode,
+                                13.0,
+                                palette.accent,
+                            );
                         });
                     });
-                });
-                return;
-            }
+                    ui.add_space(10.0);
+                }
 
-            ScrollArea::vertical().show(ui, |ui| {
-                ui.with_layout(rtl::column_layout(rtl_mode), |ui| match self.active_tab {
-                    ActiveTab::Dashboard => self.render_dashboard_tab(ui, palette),
-                    ActiveTab::Missing => self.render_missing_tab(ui, palette),
-                    ActiveTab::Duplicates => self.render_duplicates_tab(ui, palette),
-                    ActiveTab::Unused => self.render_unused_tab(ui, palette),
-                    ActiveTab::Cache => self.render_cache_tab(ui, palette),
-                    ActiveTab::Repair => self.render_repair_tab(ui, palette),
+                // Compact Busy or Status banner (NEVER expands vertically)
+                if let Some((_, ref busy)) = self.busy {
+                    let text = match busy {
+                        BusyKind::Analyzing | BusyKind::Fingerprinting => l.busy_analyzing,
+                        BusyKind::Repairing => l.busy_repairing,
+                    };
+                    banner_frame(palette.accent_tint, palette.accent).show(ui, |ui| {
+                        rtl::row(ui, rtl_mode, |ui| {
+                            ui.spinner();
+                            rtl::colored(ui, text, rtl_mode, 13.0, palette.ink);
+                        });
+                    });
+                    ui.add_space(10.0);
+                } else if let Some((msg, is_err)) = self.status_message.clone() {
+                    let (fg, bg, border) = if is_err {
+                        (palette.err, palette.err_tint, palette.err)
+                    } else {
+                        (palette.ok, palette.ok_tint, palette.ok)
+                    };
+                    let mut dismiss = false;
+                    banner_frame(bg, border).show(ui, |ui| {
+                        rtl::row(ui, rtl_mode, |ui| {
+                            rtl::colored(ui, &msg, rtl_mode, 13.0, fg);
+                            ui.with_layout(rtl::row_layout(!rtl_mode), |ui| {
+                                if ui.small_button("×").clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                    });
+                    if dismiss {
+                        self.status_message = None;
+                    }
+                    ui.add_space(10.0);
+                }
+
+                if self.report.is_none() {
+                    self.render_empty_state(ui, palette, rtl_mode);
+                    return;
+                }
+
+                ScrollArea::vertical().show(ui, |ui| {
+                    ui.with_layout(rtl::column_layout(rtl_mode), |ui| match self.active_tab {
+                        ActiveTab::Dashboard => self.render_dashboard_tab(ui, palette),
+                        ActiveTab::Missing => self.render_missing_tab(ui, palette),
+                        ActiveTab::Duplicates => self.render_duplicates_tab(ui, palette),
+                        ActiveTab::Unused => self.render_unused_tab(ui, palette),
+                        ActiveTab::Cache => self.render_cache_tab(ui, palette),
+                        ActiveTab::Repair => self.render_repair_tab(ui, palette),
+                    });
+                });
+            });
+    }
+
+    fn render_empty_state(&mut self, ui: &mut Ui, palette: Palette, rtl_mode: bool) {
+        let l = Labels::for_lang(self.language);
+        let avail = ui.available_size();
+        let card_w = avail.x.clamp(300.0, 540.0);
+        let top_pad = ((avail.y - 240.0) * 0.35).max(24.0);
+
+        ui.add_space(top_pad);
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(card_w);
+            card_frame(palette).show(ui, |ui| {
+                ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
+                    rtl::colored(ui, l.app_title, rtl_mode, 12.0, palette.accent);
+                    ui.add_space(2.0);
+                    rtl::heading(ui, l.empty_heading, rtl_mode);
+                    ui.add_space(6.0);
+                    rtl::muted_with_color(ui, l.drop_hint, rtl_mode, palette.muted);
+                    ui.add_space(14.0);
+                    if rtl::filled_button(
+                        ui,
+                        self.busy.is_none(),
+                        l.btn_open_project,
+                        rtl_mode,
+                        palette.accent_button,
+                        palette.on_accent,
+                    )
+                    .clicked()
+                        && let Some(path) = rfd::FileDialog::new()
+                            .add_filter("Premiere Pro Project", &["prproj", "xml"])
+                            .pick_file()
+                    {
+                        self.open_project(path);
+                    }
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    rtl::muted_with_color(ui, l.empty_safe_note, rtl_mode, palette.muted);
                 });
             });
         });
@@ -732,41 +947,65 @@ impl ProjMedicApp {
         // Project header + Health card
         card_frame(palette).show(ui, |ui| {
             ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
-                rtl::heading(ui, l.summary_heading, rtl_mode);
-                rtl::path_label(ui, &report.project_path.display().to_string(), palette.path);
-                ui.add_space(6.0);
-
-                let health = report.summary.health_score;
+                let health = report.summary.health_score.min(100);
                 let h_color = palette.health_color(health);
-                rtl::colored(
-                    ui,
-                    &format!("{}: {health} / 100", l.health_score),
-                    rtl_mode,
-                    16.0,
-                    h_color,
-                );
+
+                rtl::row(ui, rtl_mode, |ui| {
+                    rtl::heading(ui, l.summary_heading, rtl_mode);
+                    ui.with_layout(rtl::row_layout(!rtl_mode), |ui| {
+                        rtl::tabular_value(ui, &format!("{health} / 100"), 15.0, h_color);
+                        rtl::muted_with_color(ui, l.health_score, rtl_mode, palette.muted);
+                    });
+                });
+
+                ui.add_space(4.0);
+                rtl::path_label(ui, &report.project_path.display().to_string(), palette.path);
+
+                let storage_fmt = if report.was_gzipped {
+                    l.gzipped_xml
+                } else {
+                    l.plain_xml
+                };
+                let mut meta_parts = vec![format!(
+                    "{}: {} ({} / XML {})",
+                    l.project_format,
+                    storage_fmt,
+                    fmt_bytes(report.compressed_size_bytes, lang),
+                    fmt_bytes(report.xml_size_bytes, lang)
+                )];
+                if let Some(ref ver) = report.premiere_version {
+                    meta_parts.push(format!(
+                        "{}: {}",
+                        l.premiere_version,
+                        sanitize_display_text(ver)
+                    ));
+                }
+                ui.add_space(2.0);
+                rtl::muted_with_color(ui, &meta_parts.join("  |  "), rtl_mode, palette.muted);
+
+                ui.add_space(8.0);
                 ui.add(
                     ProgressBar::new(f32::from(health) / 100.0)
                         .fill(h_color)
-                        .desired_height(10.0),
+                        .desired_height(7.0),
                 );
             });
         });
 
         ui.add_space(10.0);
 
-        // KPI Grid (2 rows x 3 cards)
+        // KPI Grid: 2 explicit horizontal rows x 3 equal cards for crisp alignment
         let cache_str = report
             .cache
             .as_ref()
             .map_or_else(|| "-".to_owned(), |c| fmt_bytes(c.total_bytes, lang));
 
-        let kpis: [(&str, String, String, Color32); 6] = [
+        let row1: [(&str, String, String, egui::Color32); 3] = [
             (
                 l.total_media,
                 report.summary.total_media.to_string(),
                 format!("{}: {}", l.synthetic_media, report.summary.synthetic_media),
-                palette.accent,
+                palette.ink,
             ),
             (
                 l.online_media,
@@ -790,6 +1029,9 @@ impl ProjMedicApp {
                     palette.err
                 },
             ),
+        ];
+
+        let row2: [(&str, String, String, egui::Color32); 3] = [
             (
                 l.duplicate_groups,
                 report.summary.duplicate_groups.to_string(),
@@ -804,38 +1046,32 @@ impl ProjMedicApp {
                 l.unused_media,
                 report.summary.unused_media.to_string(),
                 fmt_bytes(report.summary.unused_online_bytes, lang),
-                palette.warn,
+                if report.summary.unused_media == 0 {
+                    palette.ok
+                } else {
+                    palette.warn
+                },
             ),
             (
                 l.cache_total_size,
                 cache_str,
                 format!(
-                    "{}: {} | {}: {}",
+                    "{}: {}  |  {}: {}",
                     l.sequences, report.summary.sequence_count, l.bins, report.summary.bin_count
                 ),
                 palette.accent,
             ),
         ];
 
-        ui.columns(3, |cols| {
-            for (idx, (title, val, sub, color)) in kpis.iter().enumerate() {
-                let col_idx = if rtl_mode { 2 - (idx % 3) } else { idx % 3 };
-                card_frame(palette).show(&mut cols[col_idx], |ui| {
-                    ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
-                        rtl::muted(ui, title, rtl_mode);
-                        rtl::colored(ui, val, rtl_mode, 24.0, *color);
-                        rtl::muted(ui, sub, rtl_mode);
-                    });
-                });
-                cols[col_idx].add_space(8.0);
-            }
-        });
-
+        render_kpi_row(ui, &row1, palette, rtl_mode);
         ui.add_space(8.0);
+        render_kpi_row(ui, &row2, palette, rtl_mode);
+        ui.add_space(10.0);
 
-        // Quick export bar
+        // Export action strip (full-width card matching KPI grid)
         card_frame(palette).show(ui, |ui| {
-            ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
+            ui.set_min_width(ui.available_width());
+            rtl::row_wrapped(ui, rtl_mode, |ui| {
                 if rtl::button(ui, l.btn_export_html, rtl_mode).clicked() {
                     self.export_report_dialog(ExportFormat::Html);
                 }
@@ -861,26 +1097,29 @@ impl ProjMedicApp {
         ui.add_space(6.0);
 
         if report.missing_media.is_empty() {
-            card_frame(palette).show(ui, |ui| {
-                rtl::colored(ui, l.no_missing_media, rtl_mode, 14.0, palette.ok);
+            banner_frame(palette.ok_tint, palette.ok).show(ui, |ui| {
+                rtl::colored(ui, l.no_missing_media, rtl_mode, 13.5, palette.ok);
             });
             return;
         }
 
         // Filter & bulk selection controls
         card_frame(palette).show(ui, |ui| {
-            ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
+            rtl::row_wrapped(ui, rtl_mode, |ui| {
                 let hint_job = rtl::bidi_layout_job(
                     l.filter_placeholder,
                     rtl_mode,
                     egui::TextStyle::Body.resolve(ui.style()),
-                    ui.visuals().weak_text_color(),
+                    palette.muted,
                 );
                 ui.add(
                     TextEdit::singleline(&mut self.filter_query)
                         .hint_text(hint_job)
-                        .desired_width(240.0),
+                        .desired_width(220.0),
                 );
+                if !self.filter_query.is_empty() && ui.small_button("×").clicked() {
+                    self.filter_query.clear();
+                }
                 if rtl::button(ui, l.btn_select_high_conf, rtl_mode).clicked() {
                     self.select_by_confidence(MatchConfidence::High);
                 }
@@ -890,16 +1129,20 @@ impl ProjMedicApp {
                 if rtl::button(ui, l.btn_clear_selection, rtl_mode).clicked() {
                     self.selected_relinks.clear();
                 }
-                rtl::muted(
+                rtl::badge(
                     ui,
                     &format!("{}: {}", l.selected_for_repair, self.selected_relinks.len()),
                     rtl_mode,
+                    palette.accent,
+                    palette.accent_tint,
+                    palette.border_strong,
                 );
             });
         });
 
         ui.add_space(8.0);
         let q = self.filter_query.trim().to_lowercase();
+        let mut shown = 0usize;
 
         for item in &report.missing_media {
             if !q.is_empty()
@@ -908,8 +1151,15 @@ impl ProjMedicApp {
             {
                 continue;
             }
+            shown += 1;
             self.render_missing_card(ui, palette, item, lang, rtl_mode);
             ui.add_space(6.0);
+        }
+
+        if shown == 0 {
+            subtle_frame(palette).show(ui, |ui| {
+                rtl::muted_with_color(ui, l.no_filter_matches, rtl_mode, palette.muted);
+            });
         }
     }
 
@@ -928,7 +1178,7 @@ impl ProjMedicApp {
 
         card_frame(palette).show(ui, |ui| {
             ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
-                ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
+                rtl::row_wrapped(ui, rtl_mode, |ui| {
                     if ui
                         .add_enabled(can_select, egui::Checkbox::without_text(&mut is_selected))
                         .changed()
@@ -940,17 +1190,16 @@ impl ProjMedicApp {
                         }
                     }
 
-                    rtl::strong(ui, &item.file_name, rtl_mode);
+                    rtl::strong(ui, &item.file_name, false);
 
                     if !item.used_in_sequences.is_empty() {
-                        rtl::muted(
+                        rtl::badge(
                             ui,
-                            &format!(
-                                "[{}: {}]",
-                                l.col_sequences,
-                                item.used_in_sequences.join(", ")
-                            ),
+                            &format!("{}: {}", l.col_sequences, item.used_in_sequences.join(", ")),
                             rtl_mode,
+                            palette.muted,
+                            palette.bg_subtle,
+                            palette.border,
                         );
                     }
 
@@ -962,22 +1211,41 @@ impl ProjMedicApp {
                     }
                 });
 
-                rtl::muted(ui, l.col_original_path, rtl_mode);
+                ui.add_space(4.0);
+                rtl::muted_with_color(ui, l.col_original_path, rtl_mode, palette.muted);
                 rtl::path_label(ui, &item.original_path, palette.err);
 
                 if let Some(manual) = self.manual_overrides.get(&item.object_id).cloned() {
+                    ui.add_space(6.0);
+                    ui.separator();
                     ui.add_space(4.0);
-                    ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
-                        rtl::colored(ui, l.custom_path_label, rtl_mode, 12.5, palette.ok);
+                    rtl::row_wrapped(ui, rtl_mode, |ui| {
+                        rtl::badge(
+                            ui,
+                            l.custom_path_label,
+                            rtl_mode,
+                            palette.ok,
+                            palette.ok_tint,
+                            palette.ok,
+                        );
                         if rtl::button(ui, l.btn_clear, rtl_mode).clicked() {
-                            self.manual_overrides.remove(&item.object_id);
+                            self.clear_manual_override(&item.object_id);
                         }
                     });
                     rtl::path_label(ui, &manual.display().to_string(), palette.ok);
                 } else if item.suggestions.is_empty() {
-                    ui.add_space(4.0);
-                    rtl::muted(ui, l.no_suggestion, rtl_mode);
+                    ui.add_space(6.0);
+                    rtl::badge(
+                        ui,
+                        l.no_suggestion,
+                        rtl_mode,
+                        palette.muted,
+                        palette.bg_subtle,
+                        palette.border,
+                    );
                 } else {
+                    ui.add_space(6.0);
+                    ui.separator();
                     ui.add_space(4.0);
                     let chosen = self
                         .chosen_suggestion_idx
@@ -987,25 +1255,29 @@ impl ProjMedicApp {
 
                     for (s_idx, sugg) in item.suggestions.iter().enumerate() {
                         let conf_color = palette.confidence_color(sugg.confidence);
-                        let badge = format!(
-                            "{} ({}%) — {}",
+                        let conf_fill = palette.confidence_tint(sugg.confidence);
+                        let conf_tag = format!(
+                            "{} ({}%)",
                             confidence_label(sugg.confidence, lang),
-                            sugg.score,
-                            join_reasons(&sugg.reasons, lang)
+                            sugg.score
                         );
-                        ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
+                        let reasons_text = join_reasons(&sugg.reasons, lang);
+
+                        rtl::row_wrapped(ui, rtl_mode, |ui| {
                             if ui.radio(chosen == s_idx, "").clicked() {
                                 self.chosen_suggestion_idx
                                     .insert(item.object_id.clone(), s_idx);
                                 self.selected_relinks.insert(item.object_id.clone());
                             }
-                            rtl::colored(ui, &badge, rtl_mode, 12.5, conf_color);
+                            rtl::badge(ui, &conf_tag, rtl_mode, conf_color, conf_fill, conf_color);
+                            rtl::muted_with_color(ui, &reasons_text, rtl_mode, palette.muted);
                         });
                         rtl::path_label(
                             ui,
                             &sugg.candidate_path.display().to_string(),
                             palette.path,
                         );
+                        ui.add_space(4.0);
                     }
                 }
             });
@@ -1024,41 +1296,95 @@ impl ProjMedicApp {
         ui.add_space(6.0);
 
         if report.duplicates.is_empty() {
-            card_frame(palette).show(ui, |ui| {
-                rtl::colored(ui, l.no_duplicates, rtl_mode, 14.0, palette.ok);
+            banner_frame(palette.ok_tint, palette.ok).show(ui, |ui| {
+                rtl::colored(ui, l.no_duplicates, rtl_mode, 13.5, palette.ok);
             });
             return;
         }
 
+        card_frame(palette).show(ui, |ui| {
+            rtl::row_wrapped(ui, rtl_mode, |ui| {
+                let hint_job = rtl::bidi_layout_job(
+                    l.filter_placeholder,
+                    rtl_mode,
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    palette.muted,
+                );
+                ui.add(
+                    TextEdit::singleline(&mut self.duplicates_filter)
+                        .hint_text(hint_job)
+                        .desired_width(240.0),
+                );
+                if !self.duplicates_filter.is_empty() && ui.small_button("×").clicked() {
+                    self.duplicates_filter.clear();
+                }
+                rtl::badge(
+                    ui,
+                    &format!(
+                        "{}: {}",
+                        l.duplicate_reclaimable,
+                        fmt_bytes(report.summary.duplicate_reclaimable_bytes, lang)
+                    ),
+                    rtl_mode,
+                    palette.warn,
+                    palette.warn_tint,
+                    palette.warn,
+                );
+            });
+        });
+
+        ui.add_space(8.0);
+        let q = self.duplicates_filter.trim().to_lowercase();
+        let mut shown = 0usize;
+
         for group in &report.duplicates {
+            if !q.is_empty()
+                && !group.key.to_lowercase().contains(&q)
+                && !group
+                    .entries
+                    .iter()
+                    .any(|e| e.path.to_lowercase().contains(&q))
+            {
+                continue;
+            }
+            shown += 1;
             card_frame(palette).show(ui, |ui| {
                 ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
-                    ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
-                        rtl::colored(
+                    rtl::row_wrapped(ui, rtl_mode, |ui| {
+                        rtl::badge(
                             ui,
                             duplicate_kind_label(group.kind, lang),
                             rtl_mode,
-                            14.0,
+                            palette.warn,
+                            palette.warn_tint,
                             palette.warn,
                         );
-                        rtl::muted(
+                        rtl::muted_with_color(
                             ui,
                             &format!(
-                                "({} {} | {}: {})",
+                                "{} {}  |  {}: {}",
                                 group.entries.len(),
                                 l.col_files,
                                 l.col_reclaimable,
                                 fmt_bytes(group.reclaimable_bytes, lang)
                             ),
                             rtl_mode,
+                            palette.muted,
                         );
                     });
+                    ui.add_space(4.0);
                     for entry in &group.entries {
                         rtl::path_label(ui, &entry.path, palette.path);
                     }
                 });
             });
             ui.add_space(6.0);
+        }
+
+        if shown == 0 {
+            subtle_frame(palette).show(ui, |ui| {
+                rtl::muted_with_color(ui, l.no_filter_matches, rtl_mode, palette.muted);
+            });
         }
     }
 
@@ -1074,34 +1400,88 @@ impl ProjMedicApp {
         ui.add_space(6.0);
 
         if report.unused_media.is_empty() {
-            card_frame(palette).show(ui, |ui| {
-                rtl::colored(ui, l.no_unused_media, rtl_mode, 14.0, palette.ok);
+            banner_frame(palette.ok_tint, palette.ok).show(ui, |ui| {
+                rtl::colored(ui, l.no_unused_media, rtl_mode, 13.5, palette.ok);
             });
             return;
         }
 
+        card_frame(palette).show(ui, |ui| {
+            rtl::row_wrapped(ui, rtl_mode, |ui| {
+                let hint_job = rtl::bidi_layout_job(
+                    l.filter_placeholder,
+                    rtl_mode,
+                    egui::TextStyle::Body.resolve(ui.style()),
+                    palette.muted,
+                );
+                ui.add(
+                    TextEdit::singleline(&mut self.unused_filter)
+                        .hint_text(hint_job)
+                        .desired_width(240.0),
+                );
+                if !self.unused_filter.is_empty() && ui.small_button("×").clicked() {
+                    self.unused_filter.clear();
+                }
+                rtl::badge(
+                    ui,
+                    &format!(
+                        "{}: {}",
+                        l.unused_disk_size,
+                        fmt_bytes(report.summary.unused_online_bytes, lang)
+                    ),
+                    rtl_mode,
+                    palette.warn,
+                    palette.warn_tint,
+                    palette.warn,
+                );
+            });
+        });
+
+        ui.add_space(8.0);
+        let q = self.unused_filter.trim().to_lowercase();
+        let mut shown = 0usize;
+
         for u in &report.unused_media {
+            if !q.is_empty()
+                && !u.file_name.to_lowercase().contains(&q)
+                && !u.original_path.to_lowercase().contains(&q)
+            {
+                continue;
+            }
+            shown += 1;
             card_frame(palette).show(ui, |ui| {
                 ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
-                    ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
-                        rtl::strong(ui, &u.file_name, rtl_mode);
-                        let (st_lbl, st_col) = if u.is_online {
-                            (l.status_online, palette.ok)
+                    rtl::row_wrapped(ui, rtl_mode, |ui| {
+                        rtl::strong(ui, &u.file_name, false);
+                        let (st_lbl, st_color, st_fill) = if u.is_online {
+                            (l.status_online, palette.ok, palette.ok_tint)
                         } else {
-                            (l.status_offline, palette.err)
+                            (l.status_offline, palette.err, palette.err_tint)
                         };
-                        rtl::colored(ui, st_lbl, rtl_mode, 12.5, st_col);
+                        rtl::badge(ui, st_lbl, rtl_mode, st_color, st_fill, st_color);
                         if let Some(sz) = u.size_bytes {
-                            rtl::muted(ui, &fmt_bytes(sz, lang), rtl_mode);
+                            rtl::tabular_value(ui, &fmt_bytes(sz, lang), 12.0, palette.muted);
                         }
                         if !u.bin_paths.is_empty() {
-                            rtl::muted(ui, &u.bin_paths.join(", "), rtl_mode);
+                            rtl::muted_with_color(
+                                ui,
+                                &u.bin_paths.join(", "),
+                                rtl_mode,
+                                palette.muted,
+                            );
                         }
                     });
+                    ui.add_space(2.0);
                     rtl::path_label(ui, &u.original_path, palette.path);
                 });
             });
             ui.add_space(5.0);
+        }
+
+        if shown == 0 {
+            subtle_frame(palette).show(ui, |ui| {
+                rtl::muted_with_color(ui, l.no_filter_matches, rtl_mode, palette.muted);
+            });
         }
     }
 
@@ -1117,35 +1497,37 @@ impl ProjMedicApp {
         ui.add_space(6.0);
 
         let Some(ref cache) = report.cache else {
-            card_frame(palette).show(ui, |ui| {
-                rtl::muted(ui, l.no_cache_found, rtl_mode);
+            subtle_frame(palette).show(ui, |ui| {
+                rtl::muted_with_color(ui, l.no_cache_found, rtl_mode, palette.muted);
             });
             return;
         };
 
         if cache.total_files == 0 {
-            card_frame(palette).show(ui, |ui| {
-                rtl::muted(ui, l.no_cache_found, rtl_mode);
+            subtle_frame(palette).show(ui, |ui| {
+                rtl::muted_with_color(ui, l.no_cache_found, rtl_mode, palette.muted);
             });
             return;
         }
 
         card_frame(palette).show(ui, |ui| {
             ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
-                rtl::colored(
-                    ui,
-                    &format!(
-                        "{}: {} ({} {})",
-                        l.cache_total_size,
-                        fmt_bytes(cache.total_bytes, lang),
-                        cache.total_files,
-                        l.col_files
-                    ),
-                    rtl_mode,
-                    16.0,
-                    palette.accent,
-                );
-                rtl::muted(
+                rtl::row_wrapped(ui, rtl_mode, |ui| {
+                    rtl::muted_with_color(ui, l.cache_total_size, rtl_mode, palette.muted);
+                    rtl::tabular_value(
+                        ui,
+                        &format!(
+                            "{} ({} {})",
+                            fmt_bytes(cache.total_bytes, lang),
+                            cache.total_files,
+                            l.col_files
+                        ),
+                        15.0,
+                        palette.accent,
+                    );
+                });
+                ui.add_space(2.0);
+                rtl::muted_with_color(
                     ui,
                     &format!(
                         "{}: {} ({} {})",
@@ -1155,6 +1537,7 @@ impl ProjMedicApp {
                         l.col_files
                     ),
                     rtl_mode,
+                    palette.muted,
                 );
             });
         });
@@ -1163,27 +1546,32 @@ impl ProjMedicApp {
         card_frame(palette).show(ui, |ui| {
             ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
                 rtl::strong(ui, l.cache_categories, rtl_mode);
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 let total = cache.total_bytes.max(1) as f32;
                 for cat in &cache.categories {
                     let frac = (cat.total_bytes as f32 / total).clamp(0.01, 1.0);
-                    rtl::label(
-                        ui,
-                        &format!(
-                            "{} — {} ({} {})",
-                            cache_category_label(cat.category, lang),
-                            fmt_bytes(cat.total_bytes, lang),
-                            cat.file_count,
-                            l.col_files
-                        ),
-                        rtl_mode,
-                    );
+                    rtl::row(ui, rtl_mode, |ui| {
+                        rtl::label(ui, cache_category_label(cat.category, lang), rtl_mode);
+                        ui.with_layout(rtl::row_layout(!rtl_mode), |ui| {
+                            rtl::tabular_value(
+                                ui,
+                                &format!(
+                                    "{} ({} {})",
+                                    fmt_bytes(cat.total_bytes, lang),
+                                    cat.file_count,
+                                    l.col_files
+                                ),
+                                12.0,
+                                palette.muted,
+                            );
+                        });
+                    });
                     ui.add(
                         ProgressBar::new(frac)
                             .fill(palette.accent)
-                            .desired_height(8.0),
+                            .desired_height(6.0),
                     );
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
             });
         });
@@ -1192,97 +1580,237 @@ impl ProjMedicApp {
         card_frame(palette).show(ui, |ui| {
             ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
                 rtl::strong(ui, l.cache_locations, rtl_mode);
+                ui.add_space(4.0);
                 for loc in &cache.scanned_locations {
                     if !loc.exists && loc.file_count == 0 {
                         continue;
                     }
-                    rtl::label(
-                        ui,
-                        &format!(
-                            "{} — {} ({} {})",
-                            loc.label,
-                            fmt_bytes(loc.total_bytes, lang),
-                            loc.file_count,
-                            l.col_files
-                        ),
-                        rtl_mode,
-                    );
+                    rtl::row(ui, rtl_mode, |ui| {
+                        rtl::label(ui, &loc.label, rtl_mode);
+                        ui.with_layout(rtl::row_layout(!rtl_mode), |ui| {
+                            rtl::tabular_value(
+                                ui,
+                                &format!(
+                                    "{} ({} {})",
+                                    fmt_bytes(loc.total_bytes, lang),
+                                    loc.file_count,
+                                    l.col_files
+                                ),
+                                12.0,
+                                palette.muted,
+                            );
+                        });
+                    });
                     rtl::path_label(ui, &loc.path.display().to_string(), palette.path);
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
                 }
             });
         });
+
+        if !cache.largest_files.is_empty() {
+            ui.add_space(8.0);
+            card_frame(palette).show(ui, |ui| {
+                ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
+                    rtl::strong(ui, l.cache_largest_files, rtl_mode);
+                    ui.add_space(4.0);
+                    for entry in &cache.largest_files {
+                        rtl::row(ui, rtl_mode, |ui| {
+                            rtl::badge(
+                                ui,
+                                cache_category_label(entry.category, lang),
+                                rtl_mode,
+                                palette.muted,
+                                palette.bg_subtle,
+                                palette.border,
+                            );
+                            ui.with_layout(rtl::row_layout(!rtl_mode), |ui| {
+                                rtl::tabular_value(
+                                    ui,
+                                    &fmt_bytes(entry.size_bytes, lang),
+                                    12.0,
+                                    palette.ink,
+                                );
+                            });
+                        });
+                        rtl::path_label(ui, &entry.path.display().to_string(), palette.path);
+                        ui.add_space(4.0);
+                    }
+                });
+            });
+        }
     }
 
     fn render_repair_tab(&mut self, ui: &mut Ui, palette: Palette) {
         let lang = self.language;
         let rtl_mode = lang.is_rtl();
         let l = Labels::for_lang(lang);
+        let is_idle = self.busy.is_none();
 
         rtl::heading(ui, l.repair_heading, rtl_mode);
         ui.add_space(6.0);
 
+        banner_frame(palette.ok_tint, palette.ok).show(ui, |ui| {
+            rtl::colored(ui, l.safe_copy_notice, rtl_mode, 12.5, palette.ok);
+        });
+        ui.add_space(10.0);
+
         card_frame(palette).show(ui, |ui| {
             ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
-                rtl::colored(ui, l.safe_copy_notice, rtl_mode, 13.0, palette.ok);
-                ui.add_space(8.0);
-
-                rtl::muted(ui, l.repair_output_path, rtl_mode);
-                ui.add(
-                    TextEdit::singleline(&mut self.custom_output_path).desired_width(f32::INFINITY),
-                );
-                ui.add_space(6.0);
-
-                rtl::muted(ui, l.repair_backup_path, rtl_mode);
-                ui.add(
-                    TextEdit::singleline(&mut self.custom_backup_dir).desired_width(f32::INFINITY),
-                );
-                ui.add_space(10.0);
-
-                let actions = self.collect_selected_actions();
-                rtl::strong(
-                    ui,
-                    &format!("{}: {}", l.selected_for_repair, actions.len()),
-                    rtl_mode,
-                );
-                ui.add_space(6.0);
-
-                let can_run = !actions.is_empty() && self.busy.is_none();
-                ui.with_layout(rtl::row_layout(rtl_mode), |ui| {
+                // Output Path + Browse button
+                rtl::muted_with_color(ui, l.repair_output_path, rtl_mode, palette.muted);
+                rtl::row(ui, rtl_mode, |ui| {
+                    let field_w = (ui.available_width() - 160.0).max(180.0);
+                    ui.add(
+                        TextEdit::singleline(&mut self.custom_output_path)
+                            .font(FontId::new(12.5, FontFamily::Monospace))
+                            .desired_width(field_w),
+                    );
                     if ui
                         .add_enabled(
-                            can_run,
+                            is_idle,
                             egui::Button::new(rtl::bidi_layout_job(
-                                l.btn_apply_repair,
+                                l.btn_browse_output,
                                 rtl_mode,
                                 egui::TextStyle::Button.resolve(ui.style()),
-                                Color32::WHITE,
-                            ))
-                            .fill(palette.ok),
+                                palette.ink,
+                            )),
                         )
                         .clicked()
                     {
-                        self.trigger_repair(false);
+                        let default_name = self.project_path.as_deref().map_or_else(
+                            || "project_repaired.prproj".to_owned(),
+                            |p| {
+                                default_output_path(p).file_name().map_or_else(
+                                    || "project_repaired.prproj".to_owned(),
+                                    |n| sanitize_display_text(&n.to_string_lossy()),
+                                )
+                            },
+                        );
+                        if let Some(save_path) = rfd::FileDialog::new()
+                            .set_file_name(default_name)
+                            .add_filter("Premiere Pro Project", &["prproj", "xml"])
+                            .save_file()
+                        {
+                            self.custom_output_path = save_path.display().to_string();
+                        }
                     }
+                });
+
+                let unsafe_output = self.is_output_path_unsafe();
+                if unsafe_output {
+                    ui.add_space(6.0);
+                    banner_frame(palette.err_tint, palette.err).show(ui, |ui| {
+                        rtl::colored(ui, l.overwrite_guard_warning, rtl_mode, 12.5, palette.err);
+                    });
+                }
+
+                ui.add_space(10.0);
+
+                // Backup Directory + Browse / Clear buttons
+                rtl::muted_with_color(ui, l.repair_backup_path, rtl_mode, palette.muted);
+                rtl::row(ui, rtl_mode, |ui| {
+                    let has_backup = !self.custom_backup_dir.trim().is_empty();
+                    let reserved = if has_backup { 210.0 } else { 150.0 };
+                    let field_w = (ui.available_width() - reserved).max(160.0);
+                    ui.add(
+                        TextEdit::singleline(&mut self.custom_backup_dir)
+                            .font(FontId::new(12.5, FontFamily::Monospace))
+                            .desired_width(field_w),
+                    );
                     if ui
                         .add_enabled(
-                            can_run,
+                            is_idle,
+                            egui::Button::new(rtl::bidi_layout_job(
+                                l.btn_browse_backup,
+                                rtl_mode,
+                                egui::TextStyle::Button.resolve(ui.style()),
+                                palette.ink,
+                            )),
+                        )
+                        .clicked()
+                        && let Some(dir) = rfd::FileDialog::new().pick_folder()
+                    {
+                        self.custom_backup_dir = dir.display().to_string();
+                    }
+                    if has_backup && rtl::button(ui, l.btn_clear, rtl_mode).clicked() {
+                        self.custom_backup_dir.clear();
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.separator();
+                ui.add_space(10.0);
+
+                let actions = self.collect_selected_actions();
+                rtl::row_wrapped(ui, rtl_mode, |ui| {
+                    rtl::strong(
+                        ui,
+                        &format!("{}: {}", l.selected_for_repair, actions.len()),
+                        rtl_mode,
+                    );
+                    if actions.is_empty()
+                        && self
+                            .report
+                            .as_ref()
+                            .is_some_and(|r| !r.missing_media.is_empty())
+                        && rtl::button(ui, l.btn_jump_missing, rtl_mode).clicked()
+                    {
+                        self.active_tab = ActiveTab::Missing;
+                    }
+                });
+
+                if actions.is_empty() {
+                    ui.add_space(4.0);
+                    rtl::muted_with_color(ui, l.no_relinks_selected_hint, rtl_mode, palette.muted);
+                }
+
+                ui.add_space(10.0);
+
+                // Clear Safe vs Write action hierarchy: Dry-Run (secondary) vs Apply (primary safe button)
+                let can_dry_run = !actions.is_empty() && is_idle;
+                let can_apply = can_dry_run && !unsafe_output;
+                rtl::row_wrapped(ui, rtl_mode, |ui| {
+                    if ui
+                        .add_enabled(
+                            can_dry_run,
                             egui::Button::new(rtl::bidi_layout_job(
                                 l.btn_dry_run_repair,
                                 rtl_mode,
                                 egui::TextStyle::Button.resolve(ui.style()),
-                                ui.visuals().strong_text_color(),
+                                palette.ink,
                             )),
                         )
                         .clicked()
                     {
                         self.trigger_repair(true);
                     }
+                    if rtl::filled_button(
+                        ui,
+                        can_apply,
+                        l.btn_apply_repair,
+                        rtl_mode,
+                        palette.ok_button,
+                        palette.on_accent,
+                    )
+                    .clicked()
+                    {
+                        self.trigger_repair(false);
+                    }
+                });
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(8.0);
+
+                rtl::row_wrapped(ui, rtl_mode, |ui| {
                     if rtl::button(ui, l.btn_export_html, rtl_mode).clicked() {
                         self.export_report_dialog(ExportFormat::Html);
                     }
                     if rtl::button(ui, l.btn_export_md, rtl_mode).clicked() {
                         self.export_report_dialog(ExportFormat::Markdown);
+                    }
+                    if rtl::button(ui, l.btn_export_json, rtl_mode).clicked() {
+                        self.export_report_dialog(ExportFormat::Json);
                     }
                 });
             });
@@ -1292,35 +1820,82 @@ impl ProjMedicApp {
             ui.add_space(10.0);
             card_frame(palette).show(ui, |ui| {
                 ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
-                    if outcome.dry_run {
-                        rtl::colored(ui, l.repair_dry_run_badge, rtl_mode, 13.5, palette.warn);
-                    }
-                    let ver_lbl = if outcome.verified_ok {
-                        l.status_yes
-                    } else {
-                        l.status_no
-                    };
-                    rtl::colored(
-                        ui,
-                        &format!("{}: {ver_lbl}", l.repair_verified),
-                        rtl_mode,
-                        14.0,
-                        if outcome.verified_ok {
-                            palette.ok
+                    rtl::row_wrapped(ui, rtl_mode, |ui| {
+                        let (ver_lbl, ver_color, ver_fill) = if outcome.verified_ok {
+                            (l.status_yes, palette.ok, palette.ok_tint)
                         } else {
-                            palette.err
-                        },
-                    );
+                            (l.status_no, palette.err, palette.err_tint)
+                        };
+                        rtl::badge(
+                            ui,
+                            &format!("{}: {ver_lbl}", l.repair_verified),
+                            rtl_mode,
+                            ver_color,
+                            ver_fill,
+                            ver_color,
+                        );
+                        if outcome.dry_run {
+                            rtl::badge(
+                                ui,
+                                l.repair_dry_run_badge,
+                                rtl_mode,
+                                palette.warn,
+                                palette.warn_tint,
+                                palette.warn,
+                            );
+                        }
+                        rtl::muted_with_color(
+                            ui,
+                            &format!(
+                                "{}: {}  |  {}: {}",
+                                l.relinks_applied_label,
+                                outcome.applied_actions.len(),
+                                l.xml_tags_updated_label,
+                                outcome.xml_tags_updated
+                            ),
+                            rtl_mode,
+                            palette.muted,
+                        );
+                    });
+
+                    ui.add_space(6.0);
                     if let Some(ref bpath) = outcome.backup_path {
-                        rtl::muted(ui, l.repair_backup_path, rtl_mode);
+                        rtl::muted_with_color(ui, l.repair_backup_path, rtl_mode, palette.muted);
                         rtl::path_label(ui, &bpath.display().to_string(), palette.path);
                     }
-                    rtl::muted(ui, l.repair_output_path, rtl_mode);
+                    if let Some(ref bhash) = outcome.backup_blake3 {
+                        rtl::muted_with_color(ui, l.backup_hash_label, rtl_mode, palette.muted);
+                        rtl::path_label(ui, bhash, palette.muted);
+                    }
+                    rtl::muted_with_color(ui, l.repair_output_path, rtl_mode, palette.muted);
                     rtl::path_label(ui, &outcome.output_path.display().to_string(), palette.ok);
                 });
             });
         }
     }
+}
+
+fn render_kpi_row(
+    ui: &mut Ui,
+    items: &[(&str, String, String, egui::Color32); 3],
+    palette: Palette,
+    rtl_mode: bool,
+) {
+    ui.columns(3, |cols| {
+        for (idx, (title, val, sub, color)) in items.iter().enumerate() {
+            let col_idx = if rtl_mode { 2 - idx } else { idx };
+            card_frame(palette).show(&mut cols[col_idx], |ui| {
+                ui.set_min_size(vec2(ui.available_width().max(0.0), 86.0));
+                ui.with_layout(rtl::column_layout(rtl_mode), |ui| {
+                    rtl::muted_with_color(ui, title, rtl_mode, palette.muted);
+                    ui.add_space(4.0);
+                    rtl::tabular_value(ui, val, 21.0, *color);
+                    ui.add_space(4.0);
+                    rtl::muted_with_color(ui, sub, rtl_mode, palette.muted);
+                });
+            });
+        }
+    });
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1437,7 +2012,7 @@ mod tests {
 
         let mut app = ProjMedicApp {
             language: Language::En,
-            dark_mode: true,
+            dark_mode: false,
             active_tab: ActiveTab::Dashboard,
             project_path: Some(p_new.clone()),
             search_dirs: Vec::new(),
@@ -1453,6 +2028,8 @@ mod tests {
             custom_output_path: String::new(),
             custom_backup_dir: String::new(),
             filter_query: String::new(),
+            duplicates_filter: String::new(),
+            unused_filter: String::new(),
             latest_analyze_id: 2,
             busy: Some((2, BusyKind::Analyzing)),
             status_message: None,
@@ -1487,5 +2064,74 @@ mod tests {
         );
         assert!(app.report.is_some());
         assert!(app.busy.is_none());
+    }
+
+    #[test]
+    fn overwrite_guard_manual_override_clear_and_headless_all_tabs_render_cleanly() {
+        let tmp = TempDir::new().expect("tempdir");
+        let prproj = tmp.path().join("adv.prproj");
+        // Adversarial project containing BiDi RLO, ANSI escapes, Arabic, emoji, and \\?\ path
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<PremiereData Version="3">
+  <Media ObjectID="1" ObjectUID="u-1">
+    <Title>Adversarial</Title>
+    <ActualMediaFilePath>\\?\D:\المونتاج\clip&#x202E;4pm.exe</ActualMediaFilePath>
+    <FilePath>\\?\D:\المونتاج\clip&#x202E;4pm.exe</FilePath>
+  </Media>
+</PremiereData>"#;
+        let (proj, rep) = make_test_project_and_report(&prproj, xml);
+
+        let ctx = egui::Context::default();
+        crate::gui::configure_fonts(&ctx);
+
+        let mut app = ProjMedicApp::new_with_ctx(&ctx, GuiLaunchConfig::default());
+        app.latest_analyze_id = 1;
+        app.project_path = Some(prproj.clone());
+        app.apply_worker_response(WorkerResponse::Analyzed {
+            request_id: 1,
+            result: Ok((proj, rep)),
+        });
+
+        // 1. Live overwrite guard detects same path as loaded source .prproj
+        assert!(!app.is_output_path_unsafe());
+        app.custom_output_path = prproj.display().to_string();
+        assert!(app.is_output_path_unsafe());
+        app.custom_output_path = default_output_path(&prproj).display().to_string();
+        assert!(!app.is_output_path_unsafe());
+
+        // 2. Clearing manual override on an item with no suggestions also unselects it
+        app.manual_overrides
+            .insert("1".to_owned(), tmp.path().join("replacement.mp4"));
+        app.selected_relinks.insert("1".to_owned());
+        assert_eq!(app.collect_selected_actions().len(), 1);
+        app.clear_manual_override("1");
+        assert!(!app.selected_relinks.contains("1"));
+        assert_eq!(app.collect_selected_actions().len(), 0);
+
+        // 3. Render every tab in Light/Dark x EN/AR without panicking
+        for dark in [false, true] {
+            app.dark_mode = dark;
+            apply_theme(&ctx, dark);
+            for lang in [Language::En, Language::Ar] {
+                app.language = lang;
+                for tab in [
+                    ActiveTab::Dashboard,
+                    ActiveTab::Missing,
+                    ActiveTab::Duplicates,
+                    ActiveTab::Unused,
+                    ActiveTab::Cache,
+                    ActiveTab::Repair,
+                ] {
+                    app.active_tab = tab;
+                    let palette = Palette::for_mode(app.dark_mode);
+                    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        app.render_top_bar(ui, palette);
+                        app.render_sidebar(ui, palette);
+                        app.render_central(ui, palette);
+                    });
+                    out.textures_delta.clear();
+                }
+            }
+        }
     }
 }
